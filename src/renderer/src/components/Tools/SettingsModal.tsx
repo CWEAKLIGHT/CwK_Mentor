@@ -56,6 +56,8 @@ export const SettingsModal: React.FC = () => {
   const [testing, setTesting] = useState(false)
   const [reindexing, setReindexing] = useState(false)
   const [vaultPath, setVaultPath] = useState('')
+  const [detectedPenSlot, setDetectedPenSlot] = useState<'rightButton' | 'eraserButton' | 'middleButton' | null>(null)
+  const [detectedPenInfo, setDetectedPenInfo] = useState<string>('')
 
   useEffect(() => {
     if (activeModal === 'settings') {
@@ -905,27 +907,96 @@ export const SettingsModal: React.FC = () => {
                   </div>
                 </div>
 
-                {/* 数位板手写调校 */}
+                {/* 数位板三键独立映射 + 按键实测识别框 */}
                 <div className="pt-4 border-t space-y-4" style={{ borderColor: 'var(--border-subtle)' }}>
-                  <div className="grid grid-cols-3 gap-3">
-                    <label className="space-y-1.5">
-                      <span className="text-xs font-medium opacity-70">笔侧键 / 鼠标右键映射</span>
-                      <select
-                        value={draft.canvas.sideButtonAction}
-                        onChange={(e) =>
-                          setDraft((d) => ({
-                            ...d,
-                            canvas: { ...d.canvas, sideButtonAction: e.target.value as PenSideButtonAction }
-                          }))
-                        }
-                        className={inputCls}
-                        style={{ borderColor: 'var(--border-subtle)' }}
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-medium">数位板笔侧键独立映射</div>
+                        <div className="text-xs opacity-60 mt-0.5">
+                          把笔上两个按键拆开绑定不同功能，避免两个键全是擦除
+                        </div>
+                      </div>
+                      <div
+                        onPointerDown={(e) => {
+                          e.preventDefault()
+                          const isEraser = e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) !== 0)
+                          const isRight = e.button === 2 || (e.pointerType === 'pen' && e.buttons === 2)
+                          const isMiddle = e.button === 1
+                          if (isEraser) {
+                            setDetectedPenSlot('eraserButton')
+                            setDetectedPenInfo('已识别：Windows Ink 橡皮键 (eraser / button=5)')
+                          } else if (isRight) {
+                            setDetectedPenSlot('rightButton')
+                            setDetectedPenInfo('已识别：右键信号 (button=2)')
+                          } else if (isMiddle) {
+                            setDetectedPenSlot('middleButton')
+                            setDetectedPenInfo('已识别：中键信号 (button=1)')
+                          } else {
+                            setDetectedPenSlot(null)
+                            setDetectedPenInfo(`普通笔尖落笔 (button=${e.button}, buttons=${e.buttons})`)
+                          }
+                        }}
+                        onContextMenu={(e) => e.preventDefault()}
+                        className="px-3 py-2 rounded-xl border border-dashed text-[11px] cursor-crosshair select-none text-center hover:border-sky-500/60 transition"
+                        style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+                        title="拿数位板笔按住侧键轻点这里即可实时探测键码"
                       >
-                        <option value="eraser" className="text-slate-900">整笔橡皮擦</option>
-                        <option value="pan" className="text-slate-900">拖动画布平移</option>
-                        <option value="region_select" className="text-slate-900">局部框选发 AI</option>
-                      </select>
-                    </label>
+                        {detectedPenInfo || '拿笔按侧键点此框实测识别'}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-3">
+                      {(
+                        [
+                          ['rightButton', '侧键 A（右键 button=2）'],
+                          ['eraserButton', '侧键 B（Ink 橡皮键）'],
+                          ['middleButton', '中键（button=1）']
+                        ] as const
+                      ).map(([slotKey, label]) => {
+                        const pb = draft.canvas.penButtons || {
+                          rightButton: draft.canvas.sideButtonAction || 'eraser',
+                          eraserButton: 'pan',
+                          middleButton: 'pan'
+                        }
+                        const highlighted = detectedPenSlot === slotKey
+                        return (
+                          <label key={slotKey} className="space-y-1.5">
+                            <span
+                              className={`text-xs font-medium ${highlighted ? 'text-sky-600 dark:text-sky-300' : 'opacity-70'}`}
+                            >
+                              {label}
+                            </span>
+                            <select
+                              value={pb[slotKey]}
+                              onChange={(e) => {
+                                const val = e.target.value as PenSideButtonAction
+                                setDraft((d) => ({
+                                  ...d,
+                                  canvas: {
+                                    ...d.canvas,
+                                    sideButtonAction: slotKey === 'rightButton' ? val : d.canvas.sideButtonAction,
+                                    penButtons: { ...pb, [slotKey]: val }
+                                  }
+                                }))
+                              }}
+                              className={`${inputCls} ${highlighted ? 'ring-2 ring-sky-500/50 border-sky-500' : ''}`}
+                              style={!highlighted ? { borderColor: 'var(--border-subtle)' } : undefined}
+                            >
+                              <option value="eraser" className="text-slate-900">整笔橡皮擦</option>
+                              <option value="pan" className="text-slate-900">拖动画布平移</option>
+                              <option value="region_select" className="text-slate-900">局部框选发 AI</option>
+                              <option value="red_pen" className="text-slate-900">临时红笔批注</option>
+                              <option value="undo" className="text-slate-900">撤销上一步</option>
+                              <option value="none" className="text-slate-900">无动作</option>
+                            </select>
+                          </label>
+                        )
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
                     <label className="space-y-1.5">
                       <span className="text-xs font-medium opacity-70">区域截屏快捷键</span>
                       <input

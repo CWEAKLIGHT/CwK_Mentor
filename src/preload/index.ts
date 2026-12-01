@@ -1,12 +1,16 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { CanvasStatePatch } from '../main/vault/vaultStore'
+import type { StampGenMessage, StampGenResult } from '../main/ai/stampGenerator'
 import type {
+  ActivityCalendarMap,
   AcpConnectionStatus,
   AppSettings,
+  CustomStampDef,
   GalleryItem,
   MasteryLevel,
   MentorStreamEvent,
   SendMentorPayload,
+  StampCategory,
   StudyRecord,
   StudyRecordSummary,
   SubjectId,
@@ -27,6 +31,17 @@ export interface CwkApiBridge {
   addGallery(subject: SubjectId, dataUrl: string, caption?: string): Promise<GalleryItem>
   deleteGallery(id: string): Promise<boolean>
   onGalleryUpdated(cb: (item: GalleryItem) => void): () => void
+
+  listCustomStamps(category?: StampCategory): Promise<CustomStampDef[]>
+  saveCustomStamp(input: { id?: string; name: string; category: StampCategory; svg: string }): Promise<CustomStampDef>
+  deleteCustomStamp(id: string): Promise<boolean>
+  generateCustomStamp(
+    category: StampCategory,
+    history: StampGenMessage[],
+    prompt: string
+  ): Promise<StampGenResult>
+
+  getActivityCalendar(): Promise<ActivityCalendarMap>
 
   triggerCapture(): Promise<string | null>
   copyImageDataUrl(dataUrl: string): Promise<boolean>
@@ -94,6 +109,14 @@ const api: CwkApiBridge = {
     ipcRenderer.on('cwk:gallery-updated', handler)
     return () => ipcRenderer.removeListener('cwk:gallery-updated', handler)
   },
+
+  listCustomStamps: (cat) => ipcRenderer.invoke('cwk:list-custom-stamps', cat),
+  saveCustomStamp: (input) => ipcRenderer.invoke('cwk:save-custom-stamp', input),
+  deleteCustomStamp: (id) => ipcRenderer.invoke('cwk:delete-custom-stamp', id),
+  generateCustomStamp: (cat, history, prompt) =>
+    ipcRenderer.invoke('cwk:generate-custom-stamp', cat, history, prompt),
+
+  getActivityCalendar: () => ipcRenderer.invoke('cwk:get-activity-calendar'),
 
   triggerCapture: () => ipcRenderer.invoke('cwk:trigger-capture'),
   copyImageDataUrl: (d) => ipcRenderer.invoke('cwk:copy-image-dataurl', d),

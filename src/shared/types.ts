@@ -80,18 +80,56 @@ export type CircuitSymbolKind =
   | 'ground'
   | 'switch'
   | 'node'
+  | 'twoport'
+
+export type MathSymbolKind =
+  | 'coord_2d'
+  | 'coord_3d'
+  | 'polar_unit'
+  | 'number_line'
+  | 'matrix_bracket'
+  | 'det_bars'
+  | 'circle_std'
+  | 'right_triangle'
+  | 'vector_arrow'
+
+export type BuiltinStampKind = CircuitSymbolKind | MathSymbolKind
+export type StampKind = BuiltinStampKind | 'custom_svg'
+export type StampCategory = 'circuits' | 'math'
+
+export interface CustomStampDef {
+  id: string
+  name: string
+  category: StampCategory
+  svg: string // 已净化、使用 currentColor 的纯矢量 SVG
+  defaultWidth: number
+  defaultHeight: number
+  createdAt: number
+}
 
 export interface CanvasStamp {
   id: string
   layer: CanvasLayer
   draftVersion: number
-  kind: CircuitSymbolKind
+  kind: StampKind
+  customStampId?: string // kind === 'custom_svg' 时指向 CustomStampDef.id
+  customSvg?: string // 内联快照，保证删掉库内模板后旧草稿依然正常显示
   x: number
   y: number
   rotation: number // degrees: 0, 90, 180, 270
   scale: number
   label: string
 }
+
+export interface DailySubjectActivity {
+  draftEdits: number
+  aiTurns: number
+  overlaySaves: number
+  total: number
+  titles: string[]
+}
+
+export type ActivityCalendarMap = Record<string, Record<SubjectId, DailySubjectActivity>>
 
 export interface PinnedCard {
   id: string
@@ -235,8 +273,14 @@ export interface EmbeddingConfig {
   topK: number
 }
 
-export type PenSideButtonAction = 'eraser' | 'pan' | 'region_select'
+export type PenSideButtonAction = 'eraser' | 'pan' | 'region_select' | 'red_pen' | 'undo' | 'none'
 export type CursorPreset = 'dot' | 'ring' | 'crossdot' | 'glow'
+
+export interface PenButtonBindings {
+  rightButton: PenSideButtonAction // button=2（多数数位板下侧键或右键）
+  eraserButton: PenSideButtonAction // buttons&32 / button=5（Windows Ink 橡皮键）
+  middleButton: PenSideButtonAction // button=1（中键或部分数位板上侧键）
+}
 
 export interface GalleryItem {
   id: string
@@ -252,7 +296,8 @@ export interface CanvasPreferences {
   grid: 'dot' | 'coord' | 'blank'
   smoothing: number // 0 - 1
   pressureSensitivity: number // 0.3 - 1.5
-  sideButtonAction: PenSideButtonAction
+  sideButtonAction: PenSideButtonAction // 向后兼容旧字段
+  penButtons: PenButtonBindings
   captureShortcut: string // default Alt+S
   floatBallShortcut: string // default Alt+M
   fontSize: number // 12 - 20 px, default 14

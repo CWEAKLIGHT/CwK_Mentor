@@ -76,6 +76,11 @@ export function createDefaultSettings(): AppSettings {
       smoothing: 0.45,
       pressureSensitivity: 0.9,
       sideButtonAction: 'eraser',
+      penButtons: {
+        rightButton: 'eraser',
+        eraserButton: 'pan',
+        middleButton: 'pan'
+      },
       captureShortcut: 'Alt+S',
       floatBallShortcut: 'Alt+M',
       fontSize: 14,

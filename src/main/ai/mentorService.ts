@@ -157,6 +157,9 @@ export class MentorService {
         messages: [...latestRecord.messages, assistantMsg]
       })
 
+      // 自动记录 AI 辅导活跃度到热力图
+      this.vault.recordActivity(latestRecord.subject, 'ai', latestRecord.title)
+
       // 自动异步更新当前记录的向量索引
       void this.vault.indexRecordEmbedding(payload.recordId).catch(() => {})
 

@@ -15,6 +15,7 @@ import {
   testDirectApiConnection
 } from '../src/main/ai/directApiEngine'
 import { AcpClientManager, evaluateAcpPermissionRequest } from '../src/main/ai/acpEngine'
+import { sanitizeSvgMarkup } from '../src/shared/svgSanitize'
 
 const tempDirs: string[] = []
 function makeTempVault(): VaultStore {
@@ -457,5 +458,39 @@ describe('工程可靠性与安全加固回归测试', () => {
     expect(normalReq.temperature).toBe(0.3)
     expect(normalReq.max_tokens).toBe(2048)
     expect(normalReq.max_completion_tokens).toBeUndefined()
+  })
+
+  it('AI 自定义图元 SVG 安全清洗并持久化保存与删除', () => {
+    const dirty =
+      'NAME: NPN\n<svg viewBox="0 0 120 120" onload="alert(1)"><script>evil()</script><circle cx="60" cy="60" r="30" stroke="currentColor" onclick="hack()"/></svg>'
+    const clean = sanitizeSvgMarkup(dirty)
+    expect(clean).not.toContain('<script')
+    expect(clean).not.toContain('onload')
+    expect(clean).not.toContain('onclick')
+    expect(clean).toContain('viewBox="0 0 120 120"')
+
+    const vault = makeTempVault()
+    const saved = vault.saveCustomStamp({ name: 'NPN 三极管', category: 'circuits', svg: dirty })
+    expect(vault.listCustomStamps('circuits').map((s) => s.id)).toEqual([saved.id])
+    expect(vault.listCustomStamps('math')).toHaveLength(0)
+    expect(vault.deleteCustomStamp(saved.id)).toBe(true)
+    expect(vault.listCustomStamps()).toHaveLength(0)
+  })
+
+  it('独立每日学习热力图统计支持多科目累加且删草稿不丢记录', () => {
+    const vault = makeTempVault()
+    const rec = vault.createRecord('circuits', '三相电路测试')
+    vault.recordActivity('circuits', 'draft', rec.title, '2026-12-02')
+    vault.recordActivity('circuits', 'ai', rec.title, '2026-12-02')
+    vault.recordActivity('calculus', 'overlay', '中值定理批注', '2026-12-02')
+
+    // 即使删除草稿页，热力图活动记录依然保留
+    vault.deleteRecord(rec.id)
+
+    const cal = vault.getActivityCalendar()
+    expect(cal['2026-12-02'].circuits.total).toBe(2)
+    expect(cal['2026-12-02'].circuits.draftEdits).toBe(1)
+    expect(cal['2026-12-02'].circuits.aiTurns).toBe(1)
+    expect(cal['2026-12-02'].calculus.overlaySaves).toBe(1)
   })
 })

@@ -1,9 +1,19 @@
 import React, { Suspense, lazy, useEffect } from 'react'
-import { Pin, BookMarked, PanelRightClose, PanelRightOpen, SlidersHorizontal, CircleDot, LayoutGrid } from 'lucide-react'
+import {
+  Pin,
+  BookMarked,
+  PanelRightClose,
+  PanelRightOpen,
+  SlidersHorizontal,
+  CircleDot,
+  LayoutGrid,
+  CalendarDays
+} from 'lucide-react'
 import { DEFAULT_SUBJECTS, type SubjectId } from '../../shared/types'
 import { useAppStore } from './store/useAppStore'
 import { InkCanvas } from './components/Canvas/InkCanvas'
 import { MentorSidebar } from './components/Mentor/MentorSidebar'
+import { ActivityHeatmapPopover } from './components/Heatmap/ActivityHeatmapPopover'
 
 // 隐藏按需弹窗全部懒加载，大幅削减首屏 JS 体积
 const CommandPalette = lazy(() =>
@@ -24,6 +34,9 @@ const HistoryMemoryModal = lazy(() =>
 const GalleryModal = lazy(() =>
   import('./components/Tools/GalleryModal').then((m) => ({ default: m.GalleryModal }))
 )
+const StampWorkshopModal = lazy(() =>
+  import('./components/Tools/StampWorkshopModal').then((m) => ({ default: m.StampWorkshopModal }))
+)
 const SettingsModal = lazy(() =>
   import('./components/Tools/SettingsModal').then((m) => ({ default: m.SettingsModal }))
 )
@@ -33,12 +46,14 @@ export const App: React.FC = () => {
   const settings = useAppStore((s) => s.settings)
   const activeRecord = useAppStore((s) => s.activeRecord)
   const activeModal = useAppStore((s) => s.activeModal)
+  const heatmapOpen = useAppStore((s) => s.heatmapOpen)
   const mentorOpen = useAppStore((s) => s.mentorOpen)
   const alwaysOnTop = useAppStore((s) => s.alwaysOnTop)
   const toast = useAppStore((s) => s.toast)
 
   const init = useAppStore((s) => s.init)
   const setMentorOpen = useAppStore((s) => s.setMentorOpen)
+  const setHeatmapOpen = useAppStore((s) => s.setHeatmapOpen)
   const toggleAlwaysOnTop = useAppStore((s) => s.toggleAlwaysOnTop)
   const setActiveModal = useAppStore((s) => s.setActiveModal)
   const mutateActiveRecord = useAppStore((s) => s.mutateActiveRecord)
@@ -121,6 +136,7 @@ export const App: React.FC = () => {
       } else if (e.key === 'Escape') {
         const cur = useAppStore.getState().activeModal
         if (cur !== 'none') setActiveModal('none')
+        if (useAppStore.getState().heatmapOpen) setHeatmapOpen(false)
       }
     }
 
@@ -230,6 +246,18 @@ export const App: React.FC = () => {
           </button>
 
           <button
+            onClick={() => setHeatmapOpen(!heatmapOpen)}
+            className={`p-1.5 rounded-lg transition ${
+              heatmapOpen
+                ? 'bg-emerald-500/18 text-emerald-600 dark:text-emerald-300'
+                : 'hover:bg-slate-500/10 opacity-70 hover:opacity-100'
+            }`}
+            title="每日分科学习热力图"
+          >
+            <CalendarDays className="w-3.5 h-3.5" />
+          </button>
+
+          <button
             onClick={() => setActiveModal('history')}
             className="p-1.5 rounded-lg hover:bg-slate-500/10 opacity-70 hover:opacity-100"
             title="历史记忆库 & 错题重做"
@@ -273,6 +301,9 @@ export const App: React.FC = () => {
         )}
       </main>
 
+      {/* 顶栏分科学习热力图下拉面板 */}
+      <ActivityHeatmapPopover />
+
       {/* 懒加载按需弹出层 */}
       {activeModal !== 'none' && (
         <Suspense fallback={null}>
@@ -282,6 +313,7 @@ export const App: React.FC = () => {
           {activeModal === 'calculus' && <CalculusToolModal />}
           {activeModal === 'history' && <HistoryMemoryModal />}
           {activeModal === 'gallery' && <GalleryModal />}
+          {activeModal === 'stamp_workshop' && <StampWorkshopModal />}
           {activeModal === 'settings' && <SettingsModal />}
         </Suspense>
       )}

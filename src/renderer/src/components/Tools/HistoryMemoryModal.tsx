@@ -24,11 +24,12 @@ export const HistoryMemoryModal: React.FC = () => {
   const createNewRecord = useAppStore((s) => s.createNewRecord)
   const deleteRecord = useAppStore((s) => s.deleteRecord)
   const createNewDraftVersion = useAppStore((s) => s.createNewDraftVersion)
-  const rateCurrentReview = useAppStore((s) => s.rateCurrentReview)
+  const setRecordMastery = useAppStore((s) => s.setRecordMastery)
+  const sendMentor = useAppStore((s) => s.sendMentor)
   const refreshRecords = useAppStore((s) => s.refreshRecords)
   const showToast = useAppStore((s) => s.showToast)
 
-  const [tab, setTab] = useState<'all' | 'due' | 'search' | 'edit'>('all')
+  const [tab, setTab] = useState<'all' | 'weak' | 'search' | 'edit'>('all')
   const [subjectFilter, setSubjectFilter] = useState<SubjectId | 'all'>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [searchHits, setSearchHits] = useState<VectorSearchHit[]>([])
@@ -56,12 +57,30 @@ export const HistoryMemoryModal: React.FC = () => {
   if (activeModal !== 'history') return null
 
   const subjects = settings.subjects?.length ? settings.subjects : DEFAULT_SUBJECTS
-  const now = Date.now()
   const filtered = records.filter((r) => {
     if (subjectFilter !== 'all' && r.subject !== subjectFilter) return false
-    if (tab === 'due') return r.dueAt <= now || r.mastery === 'hard' || r.mastery === 'careless'
+    if (tab === 'weak') return r.mastery === 'hard' || r.mastery === 'careless' || r.pitfalls.length > 0
     return true
   })
+
+  const formatDaysAgo = (ts: number): string => {
+    const days = Math.floor((Date.now() - ts) / (24 * 3600 * 1000))
+    if (days <= 0) return '今天'
+    if (days === 1) return '昨天'
+    return `${days} 天前`
+  }
+
+  const triggerAiVariantQuiz = async () => {
+    const subjName =
+      subjectFilter === 'all'
+        ? '当前学科'
+        : subjects.find((s) => s.id === subjectFilter)?.name || '当前学科'
+    setActiveModal('none')
+    await sendMentor(
+      'chat',
+      `请先检索我历史学习档案里【${subjName}】的高频马虎点（pitfalls）和薄弱题，挑出最值得巩固的 1 个考点，现场给我出一道**同考点但换数值/换条件的新变式题**自测（先别给答案，等我写完草稿再帮我批改）。`
+    )
+  }
 
   const runVectorSearch = async () => {
     if (!searchQuery.trim()) return
@@ -108,10 +127,10 @@ export const HistoryMemoryModal: React.FC = () => {
 
   const masteryLabel: Record<string, string> = {
     unseen: '新题',
-    hard: '未掌握',
+    hard: '待二刷',
     careless: '易马虎',
     good: '已掌握',
-    mastered: '秒杀'
+    mastered: '已掌握'
   }
 
   return (
@@ -134,13 +153,13 @@ export const HistoryMemoryModal: React.FC = () => {
         >
           <div className="flex items-center gap-2 text-sm font-semibold">
             <BookMarked className="w-4 h-4 text-emerald-500" />
-            <span>自动历史记忆库 & 错题重做</span>
+            <span>自动历史记忆库</span>
           </div>
           <div className="flex items-center gap-1 text-xs">
             {(
               [
                 ['all', `全部记录 (${records.length})`],
-                ['due', '到期重做'],
+                ['weak', '薄弱待二刷'],
                 ['search', '向量语义检索'],
                 ['edit', '当前档案编辑']
               ] as const
@@ -184,15 +203,24 @@ export const HistoryMemoryModal: React.FC = () => {
                 {s.name}
               </button>
             ))}
-            <button
-              onClick={() => {
-                void createNewRecord(subjectFilter === 'all' ? undefined : subjectFilter)
-                setActiveModal('none')
-              }}
-              className="ml-auto flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 font-medium"
-            >
-              <Plus className="w-3.5 h-3.5" /> 新建演算页
-            </button>
+            <div className="ml-auto flex items-center gap-1.5">
+              <button
+                onClick={() => void triggerAiVariantQuiz()}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-violet-500/15 text-violet-700 dark:text-violet-300 hover:bg-violet-500/25 font-medium"
+                title="让 AI 根据历史高频马虎点，现场出 1 道同考点变式题自测"
+              >
+                <Sparkles className="w-3.5 h-3.5" /> AI 变式抽查
+              </button>
+              <button
+                onClick={() => {
+                  void createNewRecord(subjectFilter === 'all' ? undefined : subjectFilter)
+                  setActiveModal('none')
+                }}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 font-medium"
+              >
+                <Plus className="w-3.5 h-3.5" /> 新建演算页
+              </button>
+            </div>
           </div>
         )}
 
@@ -264,19 +292,21 @@ export const HistoryMemoryModal: React.FC = () => {
                   记录 ID：<code className="px-1 py-0.5 rounded bg-slate-500/15">{activeRecord.id}</code>（AI 导师可直接读取与修改保存此档案）
                 </span>
                 <div className="flex items-center gap-1">
-                  <span className="opacity-65 mr-1">复习打卡：</span>
+                  <span className="opacity-65 mr-1">状态标记：</span>
                   {(
                     [
-                      [1, '不会', 'bg-rose-500/15 text-rose-600 dark:text-rose-300'],
-                      [2, '马虎', 'bg-amber-500/15 text-amber-700 dark:text-amber-300'],
-                      [4, '会做', 'bg-sky-500/15 text-sky-600 dark:text-sky-300'],
-                      [5, '秒杀', 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300']
+                      ['unseen', '新题', 'bg-slate-500/15 text-slate-700 dark:text-slate-300'],
+                      ['hard', '待二刷', 'bg-rose-500/15 text-rose-600 dark:text-rose-300'],
+                      ['careless', '易马虎', 'bg-amber-500/15 text-amber-700 dark:text-amber-300'],
+                      ['good', '已掌握', 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300']
                     ] as const
-                  ).map(([q, label, cls]) => (
+                  ).map(([level, label, cls]) => (
                     <button
-                      key={q}
-                      onClick={() => rateCurrentReview(q)}
-                      className={`px-2 py-1 rounded-lg font-medium ${cls}`}
+                      key={level}
+                      onClick={() => setRecordMastery(level)}
+                      className={`px-2 py-1 rounded-lg font-medium ${cls} ${
+                        activeRecord.mastery === level ? 'ring-1 ring-current' : 'opacity-75 hover:opacity-100'
+                      }`}
                     >
                       {label}
                     </button>
@@ -354,7 +384,7 @@ export const HistoryMemoryModal: React.FC = () => {
             <div className="space-y-2 text-xs">
               {filtered.length === 0 ? (
                 <div className="py-12 text-center opacity-55">
-                  {tab === 'due' ? '太棒啦，当前没有到期需要重做的错题！' : '暂无历史记录'}
+                  {tab === 'weak' ? '当前没有标记为「待二刷 / 易马虎」的记录' : '暂无历史记录'}
                 </div>
               ) : (
                 filtered.map((rec) => {
@@ -394,7 +424,7 @@ export const HistoryMemoryModal: React.FC = () => {
                           <span>{subj.name}</span>
                           <span>对话 {rec.messageCount} 条</span>
                           <span className="flex items-center gap-0.5">
-                            <Clock className="w-3 h-3" /> {new Date(rec.updatedAt).toLocaleString('zh-CN')}
+                            <Clock className="w-3 h-3" /> {formatDaysAgo(rec.updatedAt)}
                           </span>
                         </div>
                         {rec.pitfalls.length > 0 && (

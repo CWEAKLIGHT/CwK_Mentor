@@ -2,14 +2,19 @@ import { create } from 'zustand'
 import {
   DEFAULT_SUBJECTS,
   type AcpConnectionStatus,
+  type ActivityCalendarMap,
   type AppSettings,
+  type BuiltinStampKind,
   type CanvasLayer,
   type CanvasStamp,
-  type CircuitSymbolKind,
+  type CustomStampDef,
   type GalleryItem,
+  type MasteryLevel,
   type MentorActionMode,
   type MentorStreamEvent,
   type PinnedCard,
+  type StampCategory,
+  type StampKind,
   type Stroke,
   type StudyRecord,
   type StudyRecordSummary,
@@ -17,7 +22,6 @@ import {
   type ToolEventBadge
 } from '../../../shared/types'
 import { createDefaultSettings } from '../../../shared/defaults'
-import { updateSm2Schedule } from '../../../shared/sm2'
 
 export type ActiveModal =
   | 'none'
@@ -27,14 +31,19 @@ export type ActiveModal =
   | 'calculus'
   | 'history'
   | 'gallery'
+  | 'stamp_workshop'
   | 'settings'
 export type SettingsTab = 'api' | 'acp' | 'embedding' | 'subjects' | 'appearance'
 export type CanvasTool = 'pen' | 'red_pen' | 'eraser' | 'region_select' | 'pan' | 'stamp'
+export type StampRibbonMode = 'blank' | 'circuits' | 'math'
 
 export interface PendingStampState {
-  kind: CircuitSymbolKind
+  kind: StampKind
   label: string
   rotation: number
+  scale: number
+  customStampId?: string
+  customSvg?: string
 }
 
 interface AppState {
@@ -43,6 +52,8 @@ interface AppState {
   records: StudyRecordSummary[]
   activeRecord: StudyRecord | null
   galleryItems: GalleryItem[]
+  customStamps: CustomStampDef[]
+  activityCalendar: ActivityCalendarMap
   assetCache: Record<string, string>
   acpStatus: AcpConnectionStatus
 
@@ -51,6 +62,8 @@ interface AppState {
   alwaysOnTop: boolean
   activeModal: ActiveModal
   settingsTab: SettingsTab
+  stampRibbonMode: StampRibbonMode
+  heatmapOpen: boolean
   toast: string | null
 
   // 画板交互状态
@@ -80,6 +93,12 @@ interface AppState {
   setMentorOpen(open: boolean): void
   toggleAlwaysOnTop(): Promise<void>
   setActiveModal(modal: ActiveModal, settingsTab?: SettingsTab): void
+  setStampRibbonMode(mode: StampRibbonMode): void
+  setHeatmapOpen(open: boolean): void
+  refreshActivityCalendar(): Promise<void>
+  refreshCustomStamps(): Promise<void>
+  saveCustomStamp(input: { name: string; category: StampCategory; svg: string }): Promise<CustomStampDef | null>
+  deleteCustomStamp(id: string): Promise<void>
 
   updateSettings(next: AppSettings): Promise<void>
   refreshRecords(): Promise<void>
@@ -94,8 +113,13 @@ interface AppState {
   setPenColor(color: string): void
   setPenWidth(width: number): void
   toggleShowAnnotations(): void
-  startStampPlacement(kind: CircuitSymbolKind, label: string): void
+  startStampPlacement(kind: BuiltinStampKind, label: string): void
+  startCustomStampPlacement(def: CustomStampDef): void
   rotatePendingStamp(): void
+  scalePendingStamp(delta: number): void
+  updateCanvasStamp(id: string, patch: Partial<Pick<CanvasStamp, 'x' | 'y' | 'rotation' | 'scale' | 'label'>>): void
+  deleteCanvasStamp(id: string): void
+  setRecordMastery(mastery: MasteryLevel): void
   pushUndoSnapshot(): void
   undo(): void
   redo(): void
@@ -113,7 +137,6 @@ interface AppState {
   pinCardToCanvas(title: string, markdown: string): void
   updatePinnedCardPos(id: string, x: number, y: number): void
   removePinnedCard(id: string): void
-  rateCurrentReview(quality: 1 | 2 | 4 | 5): void
   ensureAssetLoaded(assetName: string): Promise<string | null>
   registerCanvasSnapshotFn(
     fn: ((region?: { x: number; y: number; w: number; h: number }) => Promise<string | null>) | null
@@ -168,6 +191,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   records: [],
   activeRecord: null,
   galleryItems: [],
+  customStamps: [],
+  activityCalendar: {},
   assetCache: {},
   acpStatus: { connected: false, supportsImage: false },
 
@@ -175,6 +200,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   alwaysOnTop: false,
   activeModal: 'none',
   settingsTab: 'api',
+  stampRibbonMode: 'blank',
+  heatmapOpen: false,
   toast: null,
 
   tool: 'pen',
@@ -196,10 +223,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   captureCanvasSnapshot: null,
 
   init: async () => {
-    const [settings, records, acpStatus] = await Promise.all([
+    const [settings, records, acpStatus, customStamps, activityCalendar] = await Promise.all([
       window.cwk.getSettings(),
       window.cwk.listRecords(),
-      window.cwk.getAcpStatus()
+      window.cwk.getAcpStatus(),
+      window.cwk.listCustomStamps(),
+      window.cwk.getActivityCalendar()
     ])
     let activeRecord: StudyRecord | null = null
     if (records.length > 0) {
@@ -215,6 +244,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       records: freshList,
       activeRecord,
       acpStatus,
+      customStamps,
+      activityCalendar,
       penColor
     })
     if (activeRecord) {
@@ -241,7 +272,36 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setActiveModal: (modal, tab) =>
-    set((s) => ({ activeModal: modal, settingsTab: tab ?? s.settingsTab })),
+    set((s) => ({ activeModal: modal, settingsTab: tab ?? s.settingsTab, heatmapOpen: false })),
+
+  setStampRibbonMode: (mode) => set({ stampRibbonMode: mode }),
+
+  setHeatmapOpen: (open) => {
+    set({ heatmapOpen: open })
+    if (open) void get().refreshActivityCalendar()
+  },
+
+  refreshActivityCalendar: async () => {
+    const activityCalendar = await window.cwk.getActivityCalendar()
+    set({ activityCalendar })
+  },
+
+  refreshCustomStamps: async () => {
+    const customStamps = await window.cwk.listCustomStamps()
+    set({ customStamps })
+  },
+
+  saveCustomStamp: async (input) => {
+    const saved = await window.cwk.saveCustomStamp(input)
+    await get().refreshCustomStamps()
+    return saved
+  },
+
+  deleteCustomStamp: async (id) => {
+    await window.cwk.deleteCustomStamp(id)
+    await get().refreshCustomStamps()
+    get().showToast('已删除自定义图元')
+  },
 
   updateSettings: async (next) => {
     const prevTheme = get().settings.canvas.theme
@@ -373,16 +433,68 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       tool: 'stamp',
       activeLayer: 'draft',
-      pendingStamp: { kind, label, rotation: 0 },
+      pendingStamp: { kind, label, rotation: 0, scale: 1 },
       activeModal: 'none'
     })
-    get().showToast(`点击画布放置「${label || kind}」· 按 R 旋转 90° · Esc 取消`)
+    get().showToast(`点击画布放置「${label || kind}」· R 旋转 · [ / ] 缩放 · Esc 取消`)
+  },
+
+  startCustomStampPlacement: (def) => {
+    set({
+      tool: 'stamp',
+      activeLayer: 'draft',
+      pendingStamp: {
+        kind: 'custom_svg',
+        label: def.name,
+        rotation: 0,
+        scale: 1,
+        customStampId: def.id,
+        customSvg: def.svg
+      },
+      activeModal: 'none'
+    })
+    get().showToast(`点击画布放置「${def.name}」· R 旋转 · [ / ] 缩放 · Esc 取消`)
   },
 
   rotatePendingStamp: () => {
     const p = get().pendingStamp
     if (!p) return
     set({ pendingStamp: { ...p, rotation: (p.rotation + 90) % 360 } })
+  },
+
+  scalePendingStamp: (delta) => {
+    const p = get().pendingStamp
+    if (!p) return
+    const next = Math.max(0.45, Math.min(2.6, Number((p.scale + delta).toFixed(2))))
+    set({ pendingStamp: { ...p, scale: next } })
+  },
+
+  updateCanvasStamp: (id, patch) => {
+    get().mutateActiveRecord((r) => ({
+      ...r,
+      stamps: r.stamps.map((st) => (st.id === id ? { ...st, ...patch } : st))
+    }))
+  },
+
+  deleteCanvasStamp: (id) => {
+    get().pushUndoSnapshot()
+    get().mutateActiveRecord((r) => ({
+      ...r,
+      stamps: r.stamps.filter((st) => st.id !== id)
+    }))
+    get().showToast('已删除图元')
+  },
+
+  setRecordMastery: (mastery) => {
+    get().mutateActiveRecord((r) => ({ ...r, mastery }), true)
+    const labelMap: Record<MasteryLevel, string> = {
+      unseen: '已标为新题',
+      hard: '已标为待二刷',
+      careless: '已标为易马虎',
+      good: '已标为已掌握',
+      mastered: '已标为已掌握'
+    }
+    get().showToast(labelMap[mastery])
   },
 
   pushUndoSnapshot: () => {
@@ -605,15 +717,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       (r) => ({ ...r, pinnedCards: r.pinnedCards.filter((c) => c.id !== id) }),
       true
     )
-  },
-
-  rateCurrentReview: (quality) => {
-    const rec = get().activeRecord
-    if (!rec) return
-    const { review, mastery } = updateSm2Schedule(rec.review, quality)
-    get().mutateActiveRecord((r) => ({ ...r, review, mastery }), true)
-    const labelMap = { 1: '需重点重做', 2: '记为马虎题', 4: '已掌握（下次复习已安排）', 5: '秒杀掌握！' }
-    get().showToast(labelMap[quality])
   },
 
   ensureAssetLoaded: async (assetName) => {

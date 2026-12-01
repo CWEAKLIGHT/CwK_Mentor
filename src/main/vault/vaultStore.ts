@@ -2,14 +2,17 @@ import fs from 'fs'
 import path from 'path'
 import crypto from 'crypto'
 import type {
+  ActivityCalendarMap,
   AppSettings,
   CanvasImageItem,
   CanvasStamp,
+  CustomStampDef,
   GalleryItem,
   MasteryLevel,
   PinnedCard,
   ProblemAttachment,
   ReviewSchedule,
+  StampCategory,
   Stroke,
   StudyRecord,
   StudyRecordSummary,
@@ -17,6 +20,7 @@ import type {
   TestConnectionResult,
   VectorSearchHit
 } from '../../shared/types'
+import { sanitizeSvgMarkup } from '../../shared/svgSanitize'
 import { createDefaultSettings, createEmptyRecord } from '../../shared/defaults'
 import { cosineSimilarity, lexicalSimilarity } from '../../shared/mathTools'
 import { requestJson } from '../ai/httpProxy'
@@ -109,11 +113,16 @@ export class VaultStore {
   readonly settingsPath: string
   readonly vectorsPath: string
   readonly galleryPath: string
+  readonly customStampsPath: string
+  readonly activityPath: string
   readonly indexMdPath: string
 
   private codec: SecretCodec
   private vectorIndex: VectorIndexFile = { version: 1, entries: {} }
   private galleryItems: GalleryItem[] = []
+  private customStamps: CustomStampDef[] = []
+  private activityMap: ActivityCalendarMap = {}
+  private lastDraftActivityStamp = new Map<string, number>()
   private summaryCache = new Map<string, StudyRecordSummary>()
   private docTextCache = new Map<string, string>()
   private rawEncryptedSecrets = { apiKey: '', embeddingApiKey: '' }
@@ -130,6 +139,8 @@ export class VaultStore {
     this.settingsPath = path.join(rootDir, 'settings.json')
     this.vectorsPath = path.join(rootDir, 'vectors.json')
     this.galleryPath = path.join(rootDir, 'gallery.json')
+    this.customStampsPath = path.join(rootDir, 'custom_stamps.json')
+    this.activityPath = path.join(rootDir, 'activity.json')
     this.indexMdPath = path.join(rootDir, 'INDEX.md')
     this.codec = codec || noopCodec
 
@@ -139,6 +150,8 @@ export class VaultStore {
 
     this.loadVectors()
     this.loadGallery()
+    this.loadCustomStamps()
+    this.loadActivity()
     this.warmRecordCaches()
   }
 
@@ -216,7 +229,11 @@ export class VaultStore {
         },
         canvas: {
           ...defaults.canvas,
-          ...(raw.canvas || {})
+          ...(raw.canvas || {}),
+          penButtons: {
+            ...defaults.canvas.penButtons,
+            ...(raw.canvas?.penButtons || {})
+          }
         },
         subjects:
           Array.isArray(raw.subjects) && raw.subjects.length > 0
@@ -417,10 +434,22 @@ export class VaultStore {
     }
 
     // 纯落笔动作跳过 mirror 和 INDEX.md 重写，消灭 O(n) I/O 卡顿
-    return this.saveRecord(merged, {
+    const saved = this.saveRecord(merged, {
       skipMirror: !metaChanged && patch.problemText === undefined,
       skipIndexMd: !metaChanged
     })
+
+    // 若本次有实际笔迹或图元变化，按 5 分钟节流记录一次当日演草活跃度
+    const hasDrawing = (saved.strokes?.length || 0) > 0 || (saved.stamps?.length || 0) > 0
+    if (hasDrawing) {
+      const now = Date.now()
+      const last = this.lastDraftActivityStamp.get(saved.id) || 0
+      if (now - last > 5 * 60 * 1000) {
+        this.lastDraftActivityStamp.set(saved.id, now)
+        this.recordActivity(saved.subject, 'draft', saved.title)
+      }
+    }
+    return saved
   }
 
   patchRecord(
@@ -853,6 +882,7 @@ export class VaultStore {
     }
     this.galleryItems.unshift(item)
     this.persistGallery()
+    this.recordActivity(subject, 'overlay', item.caption)
     return item
   }
 
@@ -868,5 +898,120 @@ export class VaultStore {
       logger.warn('VaultStore', `删除图库文件失败: ${removed.assetName}`, err)
     }
     return true
+  }
+
+  // ==================== AI 生成自定义矢量图元库 ====================
+
+  private loadCustomStamps(): void {
+    if (!fs.existsSync(this.customStampsPath)) {
+      this.customStamps = []
+      return
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.customStampsPath, 'utf8'))
+      this.customStamps = Array.isArray(parsed) ? parsed : []
+    } catch (err) {
+      backupCorruptFile(this.customStampsPath, 'VaultStore.loadCustomStamps', err)
+      this.customStamps = []
+    }
+  }
+
+  private persistCustomStamps(): void {
+    atomicWriteFileSync(this.customStampsPath, JSON.stringify(this.customStamps, null, 2))
+  }
+
+  listCustomStamps(category?: StampCategory): CustomStampDef[] {
+    return this.customStamps
+      .filter((s) => !category || s.category === category)
+      .sort((a, b) => b.createdAt - a.createdAt)
+  }
+
+  saveCustomStamp(input: {
+    id?: string
+    name: string
+    category: StampCategory
+    svg: string
+    defaultWidth?: number
+    defaultHeight?: number
+  }): CustomStampDef {
+    const cleanSvg = sanitizeSvgMarkup(input.svg)
+    const now = Date.now()
+    const existingIdx = input.id ? this.customStamps.findIndex((s) => s.id === input.id) : -1
+    const item: CustomStampDef = {
+      id: existingIdx >= 0 ? this.customStamps[existingIdx].id : `cst_${now.toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+      name: input.name.trim() || '自定义图元',
+      category: input.category,
+      svg: cleanSvg,
+      defaultWidth: input.defaultWidth ?? 110,
+      defaultHeight: input.defaultHeight ?? 110,
+      createdAt: existingIdx >= 0 ? this.customStamps[existingIdx].createdAt : now
+    }
+    if (existingIdx >= 0) this.customStamps[existingIdx] = item
+    else this.customStamps.unshift(item)
+    this.persistCustomStamps()
+    return item
+  }
+
+  deleteCustomStamp(id: string): boolean {
+    const idx = this.customStamps.findIndex((s) => s.id === id)
+    if (idx < 0) return false
+    this.customStamps.splice(idx, 1)
+    this.persistCustomStamps()
+    return true
+  }
+
+  // ==================== 独立每日学习热力图统计 (activity.json) ====================
+
+  private loadActivity(): void {
+    if (!fs.existsSync(this.activityPath)) {
+      this.activityMap = {}
+      return
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.activityPath, 'utf8'))
+      this.activityMap = parsed && typeof parsed === 'object' ? parsed : {}
+    } catch (err) {
+      backupCorruptFile(this.activityPath, 'VaultStore.loadActivity', err)
+      this.activityMap = {}
+    }
+  }
+
+  private persistActivity(): void {
+    atomicWriteFileSync(this.activityPath, JSON.stringify(this.activityMap, null, 2))
+  }
+
+  static todayDateKey(now = Date.now()): string {
+    const d = new Date(now)
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  }
+
+  recordActivity(
+    subject: SubjectId,
+    kind: 'draft' | 'ai' | 'overlay',
+    title?: string,
+    dateKey = VaultStore.todayDateKey()
+  ): void {
+    if (!this.activityMap[dateKey]) {
+      this.activityMap[dateKey] = {}
+    }
+    const day = this.activityMap[dateKey]
+    if (!day[subject]) {
+      day[subject] = { draftEdits: 0, aiTurns: 0, overlaySaves: 0, total: 0, titles: [] }
+    }
+    const entry = day[subject]
+    if (kind === 'draft') entry.draftEdits += 1
+    else if (kind === 'ai') entry.aiTurns += 1
+    else if (kind === 'overlay') entry.overlaySaves += 1
+    entry.total = entry.draftEdits + entry.aiTurns + entry.overlaySaves
+
+    const cleanTitle = (title || '').trim()
+    if (cleanTitle && !entry.titles.includes(cleanTitle)) {
+      entry.titles = [cleanTitle, ...entry.titles].slice(0, 8)
+    }
+    this.persistActivity()
+  }
+
+  getActivityCalendar(): ActivityCalendarMap {
+    return this.activityMap
   }
 }

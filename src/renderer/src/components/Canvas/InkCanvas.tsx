@@ -15,13 +15,18 @@ import {
   Lightbulb,
   Copy,
   X,
-  RotateCw
+  RotateCw,
+  Trash2,
+  ZoomIn,
+  ZoomOut
 } from 'lucide-react'
-import type { CanvasStamp, Stroke, StrokePoint } from '../../../../shared/types'
+import type { CanvasStamp, PenSideButtonAction, Stroke, StrokePoint } from '../../../../shared/types'
 import { useAppStore } from '../../store/useAppStore'
-import { drawCircuitSymbol } from './circuitSymbols'
+import { drawStampSymbol, getStampHitRadius } from './circuitSymbols'
 import { MarkdownMath } from './MarkdownMath'
 import { ProblemDock } from './ProblemDock'
+import { StampRibbon } from './StampRibbon'
+import { StudyTimerWidget } from './StudyTimerWidget'
 
 interface Viewport {
   x: number
@@ -119,8 +124,13 @@ export const InkCanvas: React.FC = () => {
   const redoStack = useAppStore((s) => s.redoStack)
 
   const setTool = useAppStore((s) => s.setTool)
+  const setPenColor = useAppStore((s) => s.setPenColor)
+  const setPenWidth = useAppStore((s) => s.setPenWidth)
   const toggleShowAnnotations = useAppStore((s) => s.toggleShowAnnotations)
   const rotatePendingStamp = useAppStore((s) => s.rotatePendingStamp)
+  const scalePendingStamp = useAppStore((s) => s.scalePendingStamp)
+  const updateCanvasStamp = useAppStore((s) => s.updateCanvasStamp)
+  const deleteCanvasStamp = useAppStore((s) => s.deleteCanvasStamp)
   const pushUndoSnapshot = useAppStore((s) => s.pushUndoSnapshot)
   const undo = useAppStore((s) => s.undo)
   const redo = useAppStore((s) => s.redo)
@@ -146,18 +156,22 @@ export const InkCanvas: React.FC = () => {
   const [spacePressed, setSpacePressed] = useState(false)
   const [hoverWorld, setHoverWorld] = useState<{ x: number; y: number } | null>(null)
   const [selectedRegion, setSelectedRegion] = useState<RegionRect | null>(null)
+  const [selectedStampId, setSelectedStampId] = useState<string | null>(null)
+  const [penPopoverOpen, setPenPopoverOpen] = useState(false)
   const [cursorVisible, setCursorVisible] = useState(false)
 
   // 实时交互 refs（零延迟绘制，不阻塞 React render）
   const activeStrokeRef = useRef<Stroke | null>(null)
   const interactionRef = useRef<{
-    mode: 'none' | 'draw' | 'erase' | 'pan' | 'select'
+    mode: 'none' | 'draw' | 'erase' | 'pan' | 'select' | 'drag_stamp'
     pointerId: number
     startScreenX: number
     startScreenY: number
     startViewX: number
     startViewY: number
     regionStartWorld?: { x: number; y: number }
+    dragStampId?: string
+    dragStampOrigin?: { x: number; y: number }
     erasedSomething?: boolean
   }>({
     mode: 'none',
@@ -207,14 +221,36 @@ export const InkCanvas: React.FC = () => {
       drawSmoothStroke(ctx, activeStrokeRef.current, settings.canvas.pressureSensitivity)
     }
 
-    // 电路元件落位实时预览
+    // 电路/数学/AI 定制图元落位实时预览
     if (tool === 'stamp' && pendingStamp && hoverWorld) {
       ctx.save()
-      ctx.globalAlpha = 0.55
+      ctx.globalAlpha = 0.6
       ctx.translate(hoverWorld.x, hoverWorld.y)
       ctx.rotate((pendingStamp.rotation * Math.PI) / 180)
-      drawCircuitSymbol(ctx, pendingStamp.kind, pendingStamp.label, '#0284c7')
+      ctx.scale(pendingStamp.scale, pendingStamp.scale)
+      drawStampSymbol(
+        ctx,
+        { kind: pendingStamp.kind, label: pendingStamp.label, customSvg: pendingStamp.customSvg },
+        '#0284c7',
+        () => schedulePresent()
+      )
       ctx.restore()
+    }
+
+    // 选中图元的高亮编辑框
+    if (selectedStampId && activeRecord) {
+      const sel = activeRecord.stamps.find((st) => st.id === selectedStampId)
+      if (sel) {
+        const r = getStampHitRadius(sel.kind, sel.scale)
+        ctx.save()
+        ctx.strokeStyle = '#0284c7'
+        ctx.fillStyle = 'rgba(14, 165, 233, 0.06)'
+        ctx.lineWidth = 1.5 / viewport.scale
+        ctx.setLineDash([5 / viewport.scale, 4 / viewport.scale])
+        ctx.fillRect(sel.x - r, sel.y - r, r * 2, r * 2)
+        ctx.strokeRect(sel.x - r, sel.y - r, r * 2, r * 2)
+        ctx.restore()
+      }
     }
 
     // 局部框选区域
@@ -230,7 +266,7 @@ export const InkCanvas: React.FC = () => {
     }
 
     ctx.restore()
-  }, [viewport, settings.canvas.pressureSensitivity, tool, pendingStamp, hoverWorld, selectedRegion])
+  }, [viewport, settings.canvas.pressureSensitivity, tool, pendingStamp, hoverWorld, selectedRegion, selectedStampId, activeRecord])
 
   const schedulePresent = useCallback(() => {
     if (rafIdRef.current !== null) return
@@ -340,7 +376,7 @@ export const InkCanvas: React.FC = () => {
         ctx.translate(st.x, st.y)
         ctx.rotate((st.rotation * Math.PI) / 180)
         ctx.scale(st.scale, st.scale)
-        drawCircuitSymbol(ctx, st.kind, st.label, stampColor)
+        drawStampSymbol(ctx, st, stampColor, () => rebuildStaticLayer())
         ctx.restore()
       }
     }
@@ -357,7 +393,7 @@ export const InkCanvas: React.FC = () => {
           ctx.translate(st.x, st.y)
           ctx.rotate((st.rotation * Math.PI) / 180)
           ctx.scale(st.scale, st.scale)
-          drawCircuitSymbol(ctx, st.kind, st.label, '#dc2626')
+          drawStampSymbol(ctx, st, '#dc2626', () => rebuildStaticLayer())
           ctx.restore()
         }
       }
@@ -445,8 +481,24 @@ export const InkCanvas: React.FC = () => {
       } else if ((e.key === 'r' || e.key === 'R') && pendingStamp) {
         e.preventDefault()
         rotatePendingStamp()
+      } else if ((e.key === 'r' || e.key === 'R') && selectedStampId && activeRecord) {
+        e.preventDefault()
+        const sel = activeRecord.stamps.find((st) => st.id === selectedStampId)
+        if (sel) updateCanvasStamp(sel.id, { rotation: (sel.rotation + 90) % 360 })
+      } else if ((e.key === ']' || e.key === '+' || e.key === '=') && pendingStamp) {
+        e.preventDefault()
+        scalePendingStamp(0.15)
+      } else if ((e.key === '[' || e.key === '-') && pendingStamp) {
+        e.preventDefault()
+        scalePendingStamp(-0.15)
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedStampId) {
+        e.preventDefault()
+        deleteCanvasStamp(selectedStampId)
+        setSelectedStampId(null)
       } else if (e.key === 'Escape') {
         if (selectedRegion) setSelectedRegion(null)
+        if (selectedStampId) setSelectedStampId(null)
+        if (penPopoverOpen) setPenPopoverOpen(false)
         if (tool === 'stamp') setTool('pen')
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault()
@@ -466,7 +518,21 @@ export const InkCanvas: React.FC = () => {
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
     }
-  }, [pendingStamp, rotatePendingStamp, selectedRegion, tool, setTool, undo, redo])
+  }, [
+    pendingStamp,
+    rotatePendingStamp,
+    scalePendingStamp,
+    selectedStampId,
+    activeRecord,
+    updateCanvasStamp,
+    deleteCanvasStamp,
+    selectedRegion,
+    penPopoverOpen,
+    tool,
+    setTool,
+    undo,
+    redo
+  ])
 
   // 渲染高清高对比白底 PNG（整页笔迹外接框 或 指定局部框选区），供 AI 视觉模型精准识别手写细节
   const exportHighContrastSnapshot = useCallback(
@@ -504,10 +570,11 @@ export const InkCanvas: React.FC = () => {
           }
         }
         for (const st of visibleStamps) {
-          minX = Math.min(minX, st.x - 55)
-          minY = Math.min(minY, st.y - 45)
-          maxX = Math.max(maxX, st.x + 55)
-          maxY = Math.max(maxY, st.y + 45)
+          const r = getStampHitRadius(st.kind, st.scale)
+          minX = Math.min(minX, st.x - r)
+          minY = Math.min(minY, st.y - r)
+          maxX = Math.max(maxX, st.x + r)
+          maxY = Math.max(maxY, st.y + r)
         }
         for (const ci of activeRecord.canvasImages) {
           minX = Math.min(minX, ci.x)
@@ -556,7 +623,7 @@ export const InkCanvas: React.FC = () => {
         ctx.translate(st.x, st.y)
         ctx.rotate((st.rotation * Math.PI) / 180)
         ctx.scale(st.scale, st.scale)
-        drawCircuitSymbol(ctx, st.kind, st.label, st.layer === 'annotation' ? '#dc2626' : '#0f172a')
+        drawStampSymbol(ctx, st, st.layer === 'annotation' ? '#dc2626' : '#0f172a')
         ctx.restore()
       }
 
@@ -620,13 +687,32 @@ export const InkCanvas: React.FC = () => {
     [viewport.scale, showAnnotations, pushUndoSnapshot, mutateActiveRecord]
   )
 
+  const findStampAtWorld = useCallback(
+    (wx: number, wy: number): CanvasStamp | null => {
+      if (!activeRecord) return null
+      const activeVer = activeRecord.activeDraftVersion
+      for (let i = activeRecord.stamps.length - 1; i >= 0; i--) {
+        const st = activeRecord.stamps[i]
+        if (st.layer === 'draft' && st.draftVersion !== activeVer) continue
+        if (st.layer === 'annotation' && !showAnnotations) continue
+        const r = getStampHitRadius(st.kind, st.scale)
+        if (Math.abs(wx - st.x) <= r && Math.abs(wy - st.y) <= r) {
+          return st
+        }
+      }
+      return null
+    },
+    [activeRecord, showAnnotations]
+  )
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!activeRecord) return
     e.currentTarget.setPointerCapture(e.pointerId)
+    if (penPopoverOpen) setPenPopoverOpen(false)
 
     const world = screenToWorld(e.clientX, e.clientY)
 
-    // 电路印章落位
+    // 1. 预设/AI 定制图元落位（落位后自动选中，方便顺手微调位置/大小/旋转）
     if (tool === 'stamp' && pendingStamp && e.button === 0) {
       pushUndoSnapshot()
       const stamp: CanvasStamp = {
@@ -634,30 +720,78 @@ export const InkCanvas: React.FC = () => {
         layer: 'draft',
         draftVersion: activeRecord.activeDraftVersion,
         kind: pendingStamp.kind,
+        customStampId: pendingStamp.customStampId,
+        customSvg: pendingStamp.customSvg,
         x: world.x,
         y: world.y,
         rotation: pendingStamp.rotation,
-        scale: 1,
+        scale: pendingStamp.scale,
         label: pendingStamp.label
       }
       mutateActiveRecord((r) => ({ ...r, stamps: [...r.stamps, stamp] }))
+      setSelectedStampId(stamp.id)
       setTool('pen')
       return
     }
 
-    // 解析手写笔尾橡皮擦 / 笔侧键 / 中键 / 空格平移
-    const isBarrelOrRight = e.button === 2 || (e.pointerType === 'pen' && e.buttons === 2)
-    const isPenTailEraser = e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) !== 0)
-    const isMiddle = e.button === 1
+    // 2. 在「抓手/编辑图元」模式下点击已有图元 → 选中并支持拖拽挪位/旋转/缩放/修改/删除
+    if (tool === 'pan' && e.button === 0 && !spacePressed) {
+      const hit = findStampAtWorld(world.x, world.y)
+      if (hit) {
+        setSelectedStampId(hit.id)
+        pushUndoSnapshot()
+        interactionRef.current = {
+          mode: 'drag_stamp',
+          pointerId: e.pointerId,
+          startScreenX: e.clientX,
+          startScreenY: e.clientY,
+          startViewX: viewport.x,
+          startViewY: viewport.y,
+          dragStampId: hit.id,
+          dragStampOrigin: { x: hit.x, y: hit.y }
+        }
+        return
+      }
+      setSelectedStampId(null)
+    }
+
+    // 3. 解析数位板三键独立映射（Windows Ink 橡皮键 / 右键 / 中键）
+    const bindings = settings.canvas.penButtons || {
+      rightButton: settings.canvas.sideButtonAction || 'eraser',
+      eraserButton: 'pan',
+      middleButton: 'pan'
+    }
+    const isPenEraserBtn = e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) !== 0)
+    const isRightBtn = e.button === 2 || (e.pointerType === 'pen' && e.buttons === 2)
+    const isMiddleBtn = e.button === 1
+
+    let mappedAction: PenSideButtonAction | null = null
+    if (isPenEraserBtn) mappedAction = bindings.eraserButton
+    else if (isRightBtn) mappedAction = bindings.rightButton
+    else if (isMiddleBtn) mappedAction = bindings.middleButton
+
+    if (mappedAction === 'undo') {
+      undo()
+      return
+    }
+    if (mappedAction === 'none') {
+      return
+    }
 
     let effectiveMode: 'draw' | 'erase' | 'pan' | 'select' = 'draw'
-    if (isMiddle || spacePressed || tool === 'pan') {
+    let tempRedPen = false
+    if (spacePressed || tool === 'pan') {
       effectiveMode = 'pan'
-    } else if (isPenTailEraser || tool === 'eraser') {
+    } else if (mappedAction) {
+      if (mappedAction === 'eraser') effectiveMode = 'erase'
+      else if (mappedAction === 'pan') effectiveMode = 'pan'
+      else if (mappedAction === 'region_select') effectiveMode = 'select'
+      else if (mappedAction === 'red_pen') {
+        effectiveMode = 'draw'
+        tempRedPen = true
+      }
+    } else if (tool === 'eraser') {
       effectiveMode = 'erase'
-    } else if (isBarrelOrRight) {
-      const mapped = settings.canvas.sideButtonAction
-      effectiveMode = mapped === 'pan' ? 'pan' : mapped === 'region_select' ? 'select' : 'erase'
     } else if (tool === 'region_select') {
       effectiveMode = 'select'
     }
@@ -685,7 +819,8 @@ export const InkCanvas: React.FC = () => {
 
     if (effectiveMode === 'draw') {
       if (selectedRegion) setSelectedRegion(null)
-      const isRed = tool === 'red_pen'
+      if (selectedStampId) setSelectedStampId(null)
+      const isRed = tempRedPen || tool === 'red_pen'
       const pressure = e.pointerType === 'pen' ? Math.max(0.1, e.pressure || 0.5) : 0.5
       const firstPt: StrokePoint = { x: world.x, y: world.y, pressure, t: Date.now() }
       activeStrokeRef.current = {
@@ -719,6 +854,16 @@ export const InkCanvas: React.FC = () => {
 
     const inter = interactionRef.current
     if (inter.mode === 'none' || inter.pointerId !== e.pointerId) return
+
+    if (inter.mode === 'drag_stamp' && inter.dragStampId && inter.dragStampOrigin) {
+      const dx = (e.clientX - inter.startScreenX) / viewport.scale
+      const dy = (e.clientY - inter.startScreenY) / viewport.scale
+      updateCanvasStamp(inter.dragStampId, {
+        x: inter.dragStampOrigin.x + dx,
+        y: inter.dragStampOrigin.y + dy
+      })
+      return
+    }
 
     if (inter.mode === 'pan') {
       setViewport((v) => ({
@@ -856,7 +1001,10 @@ export const InkCanvas: React.FC = () => {
       style={{ backgroundColor: 'var(--bg-canvas)' }}
       onContextMenu={(e) => e.preventDefault()}
     >
-      {/* 画布正上方极简草稿版本标签页（V1 / V2 / + 新建重做） */}
+      {/* 1. 软件名下方、草稿标签上方的「预设图元快捷栏」（默认空白 / 电路 / 数学 + 新建 AI 图元） */}
+      <StampRibbon />
+
+      {/* 2. 画布正上方极简草稿版本标签页（V1 / V2 / + 新建重做） */}
       {activeRecord && (
         <div
           className="h-8 px-3 border-b flex items-center gap-1 shrink-0 z-20 select-none overflow-x-auto"
@@ -1082,7 +1230,78 @@ export const InkCanvas: React.FC = () => {
         </div>
       )}
 
-      {/* 电路印章放置中提示条 */}
+      {/* 已选中图元的悬浮编辑条（改标注 / 旋转 / 缩放 / 删除） */}
+      {selectedStampId && activeRecord && (() => {
+        const sel = activeRecord.stamps.find((st) => st.id === selectedStampId)
+        if (!sel) return null
+        const r = getStampHitRadius(sel.kind, sel.scale)
+        const left = Math.max(
+          16,
+          Math.min((containerRef.current?.clientWidth || 800) - 340, sel.x * viewport.scale + viewport.x - 140)
+        )
+        const top = Math.max(12, (sel.y - r) * viewport.scale + viewport.y - 46)
+        return (
+          <div
+            className="absolute z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl border shadow-lg backdrop-blur-md text-xs"
+            style={{
+              left,
+              top,
+              backgroundColor: 'var(--bg-elevated)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-primary)'
+            }}
+          >
+            <input
+              value={sel.label}
+              onChange={(e) => updateCanvasStamp(sel.id, { label: e.target.value })}
+              placeholder="标注"
+              className="w-16 px-1.5 py-0.5 rounded-lg border bg-transparent text-xs outline-none focus:border-sky-500"
+              style={{ borderColor: 'var(--border-subtle)' }}
+              title="修改图元标注文字"
+            />
+            <button
+              onClick={() => updateCanvasStamp(sel.id, { rotation: (sel.rotation + 90) % 360 })}
+              className="p-1.5 rounded-lg hover:bg-slate-500/12"
+              title="旋转 90° (R)"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => updateCanvasStamp(sel.id, { scale: Math.min(2.6, Number((sel.scale + 0.15).toFixed(2))) })}
+              className="p-1.5 rounded-lg hover:bg-slate-500/12"
+              title="放大图元"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => updateCanvasStamp(sel.id, { scale: Math.max(0.45, Number((sel.scale - 0.15).toFixed(2))) })}
+              className="p-1.5 rounded-lg hover:bg-slate-500/12"
+              title="缩小图元"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => {
+                deleteCanvasStamp(sel.id)
+                setSelectedStampId(null)
+              }}
+              className="p-1.5 rounded-lg hover:bg-rose-500/15 text-rose-500"
+              title="删除此图元 (Delete)"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => setSelectedStampId(null)}
+              className="p-1 rounded-lg hover:bg-slate-500/10 opacity-60"
+              title="完成编辑"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )
+      })()}
+
+      {/* 电路/数学/AI 图元放置中提示条 */}
       {tool === 'stamp' && pendingStamp && (
         <div
           className="absolute bottom-20 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full border shadow-md text-xs backdrop-blur-md"
@@ -1092,16 +1311,93 @@ export const InkCanvas: React.FC = () => {
             color: 'var(--text-primary)'
           }}
         >
-          <span>点击画布放置元件「{pendingStamp.label || pendingStamp.kind}」</span>
+          <span>点击画布放置「{pendingStamp.label || pendingStamp.kind}」</span>
           <button
             onClick={rotatePendingStamp}
             className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-600 dark:text-sky-300"
           >
             <RotateCw className="w-3 h-3" /> R 旋转 ({pendingStamp.rotation}°)
           </button>
+          <button
+            onClick={() => scalePendingStamp(-0.15)}
+            className="px-1.5 py-0.5 rounded-full hover:bg-slate-500/12"
+            title="缩小 ([)"
+          >
+            -
+          </button>
+          <span className="font-mono text-[11px]">{Math.round(pendingStamp.scale * 100)}%</span>
+          <button
+            onClick={() => scalePendingStamp(0.15)}
+            className="px-1.5 py-0.5 rounded-full hover:bg-slate-500/12"
+            title="放大 (])"
+          >
+            +
+          </button>
           <button onClick={() => setTool('pen')} className="opacity-65 hover:opacity-100">
             取消
           </button>
+        </div>
+      )}
+
+      {/* 墨笔颜色与粗细极简浮条（再次点击墨笔展开） */}
+      {penPopoverOpen && (
+        <div
+          className="absolute bottom-20 left-1/2 -translate-x-1/2 z-30 flex items-center gap-3 px-3.5 py-2 rounded-2xl border shadow-lg backdrop-blur-md text-xs"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-primary)'
+          }}
+        >
+          <div className="flex items-center gap-1.5">
+            {(isInkTheme
+              ? ['#e2e8f0', '#38bdf8', '#34d399', '#fbbf24', '#c084fc']
+              : ['#1e293b', '#2563eb', '#059669', '#d97706', '#7c3aed']
+            ).map((c) => (
+              <button
+                key={c}
+                onClick={() => {
+                  setPenColor(c)
+                  setTool('pen')
+                }}
+                className={`w-5 h-5 rounded-full border-2 transition ${
+                  penColor.toLowerCase() === c.toLowerCase() ? 'scale-115 border-sky-500' : 'border-transparent hover:scale-105'
+                }`}
+                style={{ backgroundColor: c }}
+                title="切换笔色"
+              />
+            ))}
+          </div>
+          <div className="w-px h-4 bg-slate-400/25" />
+          <div className="flex items-center gap-1.5">
+            {[
+              [1.6, '细'],
+              [2.6, '中'],
+              [4.2, '粗']
+            ].map(([w, label]) => (
+              <button
+                key={label}
+                onClick={() => setPenWidth(Number(w))}
+                className={`px-2 py-0.5 rounded-lg text-[11px] ${
+                  Math.abs(penWidth - Number(w)) < 0.4
+                    ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300 font-medium'
+                    : 'hover:bg-slate-500/10 opacity-70'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+            <input
+              type="range"
+              min={1.0}
+              max={6.5}
+              step={0.2}
+              value={penWidth}
+              onChange={(e) => setPenWidth(Number(e.target.value))}
+              className="w-16 accent-sky-600"
+              title={`笔迹粗细 ${penWidth.toFixed(1)}px`}
+            />
+          </div>
         </div>
       )}
 
@@ -1114,27 +1410,61 @@ export const InkCanvas: React.FC = () => {
           color: 'var(--text-primary)'
         }}
       >
-        <button onClick={() => setTool('pen')} className={capsuleBtn(tool === 'pen')} title="压感墨笔（按住 Shift 画直线）">
+        <button
+          onClick={() => {
+            if (tool === 'pen') setPenPopoverOpen((v) => !v)
+            else {
+              setTool('pen')
+              setPenPopoverOpen(false)
+            }
+          }}
+          className={`relative ${capsuleBtn(tool === 'pen')}`}
+          title="压感墨笔（再点一下调颜色与粗细；Shift 画直线）"
+        >
           <PenTool className="w-4 h-4" />
+          <span
+            className="absolute bottom-1 right-1 w-2 h-2 rounded-full border border-white/80"
+            style={{ backgroundColor: penColor }}
+          />
         </button>
         <button
-          onClick={() => setTool('red_pen')}
+          onClick={() => {
+            setTool('red_pen')
+            setPenPopoverOpen(false)
+          }}
           className={capsuleBtn(tool === 'red_pen')}
           title="红笔批注层（复习时可一键隐藏）"
         >
           <Highlighter className="w-4 h-4 text-rose-500" />
         </button>
-        <button onClick={() => setTool('eraser')} className={capsuleBtn(tool === 'eraser')} title="整笔橡皮擦">
+        <button
+          onClick={() => {
+            setTool('eraser')
+            setPenPopoverOpen(false)
+          }}
+          className={capsuleBtn(tool === 'eraser')}
+          title="整笔橡皮擦"
+        >
           <Eraser className="w-4 h-4" />
         </button>
         <button
-          onClick={() => setTool('region_select')}
+          onClick={() => {
+            setTool('region_select')
+            setPenPopoverOpen(false)
+          }}
           className={capsuleBtn(tool === 'region_select')}
           title="框选局部草稿直接发给 AI 查马虎"
         >
           <Scan className="w-4 h-4" />
         </button>
-        <button onClick={() => setTool('pan')} className={capsuleBtn(tool === 'pan')} title="拖动画布（或按住 Space 拖动）">
+        <button
+          onClick={() => {
+            setTool('pan')
+            setPenPopoverOpen(false)
+          }}
+          className={capsuleBtn(tool === 'pan')}
+          title="抓手：拖动空白平移画布；点击/拖动已有图元可挪位、缩放、旋转或删除"
+        >
           <Hand className="w-4 h-4" />
         </button>
 
@@ -1176,6 +1506,9 @@ export const InkCanvas: React.FC = () => {
           <span>工具</span>
         </button>
       </div>
+
+      {/* 左下角极简计时插件 */}
+      <StudyTimerWidget />
 
       {/* 右下角极低调缩放指示（点击归位） */}
       <button

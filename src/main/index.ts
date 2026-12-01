@@ -1,9 +1,10 @@
 import { app, BrowserWindow, clipboard, globalShortcut, ipcMain, nativeImage, safeStorage, shell } from 'electron'
 import fs from 'fs'
 import path from 'path'
-import type { AppSettings, MasteryLevel, SendMentorPayload, StudyRecord, SubjectId } from '../shared/types'
+import type { AppSettings, MasteryLevel, SendMentorPayload, StampCategory, StudyRecord, SubjectId } from '../shared/types'
 import { VaultStore, type CanvasStatePatch, type SecretCodec } from './vault/vaultStore'
 import { MentorService } from './ai/mentorService'
+import { generateCustomStampWithApi, type StampGenMessage } from './ai/stampGenerator'
 import { captureScreenRegion } from './capture'
 import { FloatingOverlayManager } from './overlayManager'
 import { logger } from './logger'
@@ -244,6 +245,25 @@ function registerIpcHandlers(): void {
     vault.addGalleryItem(subject, dataUrl, caption)
   )
   ipcMain.handle('cwk:delete-gallery', (_e, id: string) => vault.deleteGalleryItem(id))
+
+  // ---- 自定义矢量图元库 & AI 搓图元 ----
+  ipcMain.handle('cwk:list-custom-stamps', (_e, category?: StampCategory) =>
+    vault.listCustomStamps(category)
+  )
+  ipcMain.handle(
+    'cwk:save-custom-stamp',
+    (_e, input: { id?: string; name: string; category: StampCategory; svg: string }) =>
+      vault.saveCustomStamp(input)
+  )
+  ipcMain.handle('cwk:delete-custom-stamp', (_e, id: string) => vault.deleteCustomStamp(id))
+  ipcMain.handle(
+    'cwk:generate-custom-stamp',
+    (_e, category: StampCategory, history: StampGenMessage[], prompt: string) =>
+      generateCustomStampWithApi(vault.getSettings(), category, history, prompt)
+  )
+
+  // ---- 每日学习热力图活动统计 ----
+  ipcMain.handle('cwk:get-activity-calendar', () => vault.getActivityCalendar())
 
   ipcMain.handle('cwk:set-always-on-top', (_e, flag: boolean) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
