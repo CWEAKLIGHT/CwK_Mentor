@@ -1,0 +1,1191 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  PenTool,
+  Highlighter,
+  Eraser,
+  Scan,
+  Undo2,
+  Redo2,
+  Eye,
+  EyeOff,
+  Plus,
+  Hand,
+  Sparkles,
+  SearchCheck,
+  Lightbulb,
+  Copy,
+  X,
+  RotateCw
+} from 'lucide-react'
+import type { CanvasStamp, Stroke, StrokePoint } from '../../../../shared/types'
+import { useAppStore } from '../../store/useAppStore'
+import { drawCircuitSymbol } from './circuitSymbols'
+import { MarkdownMath } from './MarkdownMath'
+import { ProblemDock } from './ProblemDock'
+
+interface Viewport {
+  x: number
+  y: number
+  scale: number
+}
+
+interface RegionRect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+function drawSmoothStroke(
+  ctx: CanvasRenderingContext2D,
+  stroke: Stroke,
+  pressureSens: number,
+  colorOverride?: string
+): void {
+  const pts = stroke.points
+  if (pts.length === 0) return
+
+  ctx.save()
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+  ctx.strokeStyle = colorOverride || stroke.color
+  ctx.fillStyle = colorOverride || stroke.color
+  ctx.globalAlpha = stroke.opacity
+
+  if (stroke.isStraight && pts.length >= 2) {
+    const first = pts[0]
+    const last = pts[pts.length - 1]
+    ctx.lineWidth = Math.max(1.2, stroke.baseWidth)
+    ctx.beginPath()
+    ctx.moveTo(first.x, first.y)
+    ctx.lineTo(last.x, last.y)
+    ctx.stroke()
+    ctx.restore()
+    return
+  }
+
+  if (pts.length === 1) {
+    const r = Math.max(0.8, (stroke.baseWidth * (0.5 + pts[0].pressure * pressureSens)) / 2)
+    ctx.beginPath()
+    ctx.arc(pts[0].x, pts[0].y, r, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.restore()
+    return
+  }
+
+  // 分段二次贝塞尔 + 真压感动态线宽
+  for (let i = 1; i < pts.length; i++) {
+    const p0 = pts[i - 1]
+    const p1 = pts[i]
+    const prevMidX = i === 1 ? p0.x : (pts[i - 2].x + p0.x) / 2
+    const prevMidY = i === 1 ? p0.y : (pts[i - 2].y + p0.y) / 2
+    const curMidX = (p0.x + p1.x) / 2
+    const curMidY = (p0.y + p1.y) / 2
+
+    const avgP = (p0.pressure + p1.pressure) / 2
+    const factor = 0.42 + Math.min(1.6, Math.max(0.15, avgP)) * pressureSens * 0.95
+    ctx.lineWidth = Math.max(0.9, stroke.baseWidth * factor)
+
+    ctx.beginPath()
+    ctx.moveTo(prevMidX, prevMidY)
+    ctx.quadraticCurveTo(p0.x, p0.y, curMidX, curMidY)
+    ctx.stroke()
+  }
+  ctx.restore()
+}
+
+function pointToSegmentDistSq(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax
+  const dy = by - ay
+  const lenSq = dx * dx + dy * dy
+  if (lenSq < 1e-6) return (px - ax) ** 2 + (py - ay) ** 2
+  let t = ((px - ax) * dx + (py - ay) * dy) / lenSq
+  t = Math.max(0, Math.min(1, t))
+  const cx = ax + t * dx
+  const cy = ay + t * dy
+  return (px - cx) ** 2 + (py - cy) ** 2
+}
+
+export const InkCanvas: React.FC = () => {
+  const activeRecord = useAppStore((s) => s.activeRecord)
+  const settings = useAppStore((s) => s.settings)
+  const assetCache = useAppStore((s) => s.assetCache)
+  const tool = useAppStore((s) => s.tool)
+  const penColor = useAppStore((s) => s.penColor)
+  const penWidth = useAppStore((s) => s.penWidth)
+  const showAnnotations = useAppStore((s) => s.showAnnotations)
+  const pendingStamp = useAppStore((s) => s.pendingStamp)
+  const undoStack = useAppStore((s) => s.undoStack)
+  const redoStack = useAppStore((s) => s.redoStack)
+
+  const setTool = useAppStore((s) => s.setTool)
+  const toggleShowAnnotations = useAppStore((s) => s.toggleShowAnnotations)
+  const rotatePendingStamp = useAppStore((s) => s.rotatePendingStamp)
+  const pushUndoSnapshot = useAppStore((s) => s.pushUndoSnapshot)
+  const undo = useAppStore((s) => s.undo)
+  const redo = useAppStore((s) => s.redo)
+  const mutateActiveRecord = useAppStore((s) => s.mutateActiveRecord)
+  const setActiveModal = useAppStore((s) => s.setActiveModal)
+  const createNewDraftVersion = useAppStore((s) => s.createNewDraftVersion)
+  const switchDraftVersion = useAppStore((s) => s.switchDraftVersion)
+  const deleteDraftVersion = useAppStore((s) => s.deleteDraftVersion)
+  const sendMentor = useAppStore((s) => s.sendMentor)
+  const showToast = useAppStore((s) => s.showToast)
+  const registerCanvasSnapshotFn = useAppStore((s) => s.registerCanvasSnapshotFn)
+  const updatePinnedCardPos = useAppStore((s) => s.updatePinnedCardPos)
+  const removePinnedCard = useAppStore((s) => s.removePinnedCard)
+
+  const containerRef = useRef<HTMLDivElement>(null)
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const cursorDotRef = useRef<HTMLDivElement>(null)
+  const imageElementsRef = useRef<Map<string, HTMLImageElement>>(new Map())
+
+  const [viewport, setViewport] = useState<Viewport>({ x: 0, y: 0, scale: 1 })
+  const [spacePressed, setSpacePressed] = useState(false)
+  const [hoverWorld, setHoverWorld] = useState<{ x: number; y: number } | null>(null)
+  const [selectedRegion, setSelectedRegion] = useState<RegionRect | null>(null)
+  const [cursorVisible, setCursorVisible] = useState(false)
+
+  // 实时交互 refs（零延迟绘制，不阻塞 React render）
+  const activeStrokeRef = useRef<Stroke | null>(null)
+  const interactionRef = useRef<{
+    mode: 'none' | 'draw' | 'erase' | 'pan' | 'select'
+    pointerId: number
+    startScreenX: number
+    startScreenY: number
+    startViewX: number
+    startViewY: number
+    regionStartWorld?: { x: number; y: number }
+    erasedSomething?: boolean
+  }>({
+    mode: 'none',
+    pointerId: -1,
+    startScreenX: 0,
+    startScreenY: 0,
+    startViewX: 0,
+    startViewY: 0
+  })
+
+  const isInkTheme = settings.canvas.theme === 'ink'
+
+  const screenToWorld = useCallback(
+    (clientX: number, clientY: number) => {
+      const rect = canvasRef.current?.getBoundingClientRect()
+      if (!rect) return { x: 0, y: 0 }
+      return {
+        x: (clientX - rect.left - viewport.x) / viewport.scale,
+        y: (clientY - rect.top - viewport.y) / viewport.scale
+      }
+    },
+    [viewport]
+  )
+
+  // 预加载画布贴图
+  useEffect(() => {
+    if (!activeRecord) return
+    for (const ci of activeRecord.canvasImages) {
+      const src = assetCache[ci.assetName]
+      if (src && !imageElementsRef.current.has(ci.assetName)) {
+        const img = new Image()
+        img.src = src
+        img.onload = () => {
+          imageElementsRef.current.set(ci.assetName, img)
+          drawAll()
+        }
+      }
+    }
+  }, [activeRecord?.canvasImages, assetCache])
+
+  const drawAll = useCallback(() => {
+    const canvas = canvasRef.current
+    const container = containerRef.current
+    if (!canvas || !container || !activeRecord) return
+
+    const dpr = window.devicePixelRatio || 1
+    const w = container.clientWidth
+    const h = container.clientHeight
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr)
+      canvas.height = Math.round(h * dpr)
+    }
+
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+
+    ctx.save()
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, w, h)
+
+    // 1. 绘制护眼底纹（点阵 / 坐标网格 / 纯白）
+    const grid = settings.canvas.grid
+    if (grid !== 'blank') {
+      const spacing = 28 * viewport.scale
+      if (spacing >= 8) {
+        const offsetX = ((viewport.x % spacing) + spacing) % spacing
+        const offsetY = ((viewport.y % spacing) + spacing) % spacing
+
+        if (grid === 'dot') {
+          ctx.fillStyle = isInkTheme ? 'rgba(148,163,184,0.22)' : 'rgba(100,116,139,0.25)'
+          for (let x = offsetX; x < w; x += spacing) {
+            for (let y = offsetY; y < h; y += spacing) {
+              ctx.fillRect(x - 0.8, y - 0.8, 1.6, 1.6)
+            }
+          }
+        } else if (grid === 'coord') {
+          ctx.strokeStyle = isInkTheme ? 'rgba(148,163,184,0.12)' : 'rgba(100,116,139,0.13)'
+          ctx.lineWidth = 1
+          ctx.beginPath()
+          for (let x = offsetX; x < w; x += spacing) {
+            ctx.moveTo(x, 0)
+            ctx.lineTo(x, h)
+          }
+          for (let y = offsetY; y < h; y += spacing) {
+            ctx.moveTo(0, y)
+            ctx.lineTo(w, y)
+          }
+          ctx.stroke()
+
+          // 主坐标十字轴
+          ctx.strokeStyle = isInkTheme ? 'rgba(148,163,184,0.3)' : 'rgba(100,116,139,0.32)'
+          ctx.lineWidth = 1.3
+          ctx.beginPath()
+          const axisX = viewport.x + w * 0.42 * viewport.scale
+          const axisY = viewport.y + h * 0.5 * viewport.scale
+          ctx.moveTo(axisX, 0)
+          ctx.lineTo(axisX, h)
+          ctx.moveTo(0, axisY)
+          ctx.lineTo(w, axisY)
+          ctx.stroke()
+        }
+      }
+    }
+
+    // 2. 应用画布平移与缩放
+    ctx.translate(viewport.x, viewport.y)
+    ctx.scale(viewport.scale, viewport.scale)
+
+    // 3. 画布贴图（如高数函数图像贴图）
+    for (const ci of activeRecord.canvasImages) {
+      const img = imageElementsRef.current.get(ci.assetName)
+      if (img) {
+        ctx.drawImage(img, ci.x, ci.y, ci.width, ci.height)
+        ctx.strokeStyle = isInkTheme ? 'rgba(255,255,255,0.15)' : 'rgba(15,23,42,0.15)'
+        ctx.lineWidth = 1 / viewport.scale
+        ctx.strokeRect(ci.x, ci.y, ci.width, ci.height)
+      }
+    }
+
+    const activeVer = activeRecord.activeDraftVersion
+    const pressureSens = settings.canvas.pressureSensitivity
+    const stampColor = isInkTheme ? '#e2e8f0' : '#0f172a'
+
+    // 4. 绘制当前草稿版本笔迹 + 电路印章
+    for (const s of activeRecord.strokes) {
+      if (s.layer === 'draft' && s.draftVersion === activeVer) {
+        drawSmoothStroke(ctx, s, pressureSens)
+      }
+    }
+    for (const st of activeRecord.stamps) {
+      if (st.layer === 'draft' && st.draftVersion === activeVer) {
+        ctx.save()
+        ctx.translate(st.x, st.y)
+        ctx.rotate((st.rotation * Math.PI) / 180)
+        ctx.scale(st.scale, st.scale)
+        drawCircuitSymbol(ctx, st.kind, st.label, stampColor)
+        ctx.restore()
+      }
+    }
+
+    // 5. 红笔批注层（可一键隐藏供复习重做）
+    if (showAnnotations) {
+      for (const s of activeRecord.strokes) {
+        if (s.layer === 'annotation') {
+          drawSmoothStroke(ctx, s, pressureSens)
+        }
+      }
+      for (const st of activeRecord.stamps) {
+        if (st.layer === 'annotation') {
+          ctx.save()
+          ctx.translate(st.x, st.y)
+          ctx.rotate((st.rotation * Math.PI) / 180)
+          ctx.scale(st.scale, st.scale)
+          drawCircuitSymbol(ctx, st.kind, st.label, '#dc2626')
+          ctx.restore()
+        }
+      }
+    }
+
+    // 6. 正在书写的当前笔迹
+    if (activeStrokeRef.current) {
+      drawSmoothStroke(ctx, activeStrokeRef.current, pressureSens)
+    }
+
+    // 7. 电路元件落位实时预览
+    if (tool === 'stamp' && pendingStamp && hoverWorld) {
+      ctx.save()
+      ctx.globalAlpha = 0.55
+      ctx.translate(hoverWorld.x, hoverWorld.y)
+      ctx.rotate((pendingStamp.rotation * Math.PI) / 180)
+      drawCircuitSymbol(ctx, pendingStamp.kind, pendingStamp.label, '#0284c7')
+      ctx.restore()
+    }
+
+    // 8. 局部框选区域（供发 AI 查马虎）
+    if (selectedRegion && selectedRegion.w > 4 && selectedRegion.h > 4) {
+      ctx.save()
+      ctx.fillStyle = 'rgba(14, 165, 233, 0.08)'
+      ctx.strokeStyle = '#0284c7'
+      ctx.lineWidth = 1.6 / viewport.scale
+      ctx.setLineDash([6 / viewport.scale, 4 / viewport.scale])
+      ctx.fillRect(selectedRegion.x, selectedRegion.y, selectedRegion.w, selectedRegion.h)
+      ctx.strokeRect(selectedRegion.x, selectedRegion.y, selectedRegion.w, selectedRegion.h)
+      ctx.restore()
+    }
+
+    ctx.restore()
+  }, [activeRecord, settings, viewport, showAnnotations, isInkTheme, tool, pendingStamp, hoverWorld, selectedRegion])
+
+  useEffect(() => {
+    drawAll()
+  }, [drawAll])
+
+  useEffect(() => {
+    const onResize = () => drawAll()
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [drawAll])
+
+  // 键盘快捷键：Space 平移、R 旋转印章、Ctrl+Z/Y 撤回重做、Esc 清除选区/印章
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      const inInput =
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      if (inInput) return
+
+      if (e.code === 'Space') {
+        setSpacePressed(true)
+      } else if ((e.key === 'r' || e.key === 'R') && pendingStamp) {
+        e.preventDefault()
+        rotatePendingStamp()
+      } else if (e.key === 'Escape') {
+        if (selectedRegion) setSelectedRegion(null)
+        if (tool === 'stamp') setTool('pen')
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault()
+        if (e.shiftKey) redo()
+        else undo()
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault()
+        redo()
+      }
+    }
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') setSpacePressed(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+    }
+  }, [pendingStamp, rotatePendingStamp, selectedRegion, tool, setTool, undo, redo])
+
+  // 渲染高清高对比白底 PNG（整页笔迹外接框 或 指定局部框选区），供 AI 视觉模型精准识别手写细节
+  const exportHighContrastSnapshot = useCallback(
+    async (region?: RegionRect): Promise<string | null> => {
+      if (!activeRecord) return null
+      const activeVer = activeRecord.activeDraftVersion
+      const visibleStrokes = activeRecord.strokes.filter(
+        (s) => (s.layer === 'draft' && s.draftVersion === activeVer) || (showAnnotations && s.layer === 'annotation')
+      )
+      const visibleStamps = activeRecord.stamps.filter(
+        (st) => (st.layer === 'draft' && st.draftVersion === activeVer) || (showAnnotations && st.layer === 'annotation')
+      )
+
+      if (!region && visibleStrokes.length === 0 && visibleStamps.length === 0 && activeRecord.canvasImages.length === 0) {
+        return null
+      }
+
+      let minX = Infinity
+      let minY = Infinity
+      let maxX = -Infinity
+      let maxY = -Infinity
+
+      if (region) {
+        minX = region.x
+        minY = region.y
+        maxX = region.x + region.w
+        maxY = region.y + region.h
+      } else {
+        for (const s of visibleStrokes) {
+          for (const p of s.points) {
+            if (p.x < minX) minX = p.x
+            if (p.y < minY) minY = p.y
+            if (p.x > maxX) maxX = p.x
+            if (p.y > maxY) maxY = p.y
+          }
+        }
+        for (const st of visibleStamps) {
+          minX = Math.min(minX, st.x - 55)
+          minY = Math.min(minY, st.y - 45)
+          maxX = Math.max(maxX, st.x + 55)
+          maxY = Math.max(maxY, st.y + 45)
+        }
+        for (const ci of activeRecord.canvasImages) {
+          minX = Math.min(minX, ci.x)
+          minY = Math.min(minY, ci.y)
+          maxX = Math.max(maxX, ci.x + ci.width)
+          maxY = Math.max(maxY, ci.y + ci.height)
+        }
+        const pad = 36
+        minX -= pad
+        minY -= pad
+        maxX += pad
+        maxY += pad
+      }
+
+      const rawW = Math.max(80, maxX - minX)
+      const rawH = Math.max(80, maxY - minY)
+      const maxEdge = 1600
+      const scale = Math.min(2, maxEdge / Math.max(rawW, rawH))
+
+      const out = document.createElement('canvas')
+      out.width = Math.max(1, Math.round(rawW * scale))
+      out.height = Math.max(1, Math.round(rawH * scale))
+      const ctx = out.getContext('2d')
+      if (!ctx) return null
+
+      // 纯白底，确保视觉模型识字率拉满
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, out.width, out.height)
+      ctx.scale(scale, scale)
+      ctx.translate(-minX, -minY)
+
+      for (const ci of activeRecord.canvasImages) {
+        const img = imageElementsRef.current.get(ci.assetName)
+        if (img) ctx.drawImage(img, ci.x, ci.y, ci.width, ci.height)
+      }
+
+      const pressureSens = settings.canvas.pressureSensitivity
+      for (const s of visibleStrokes) {
+        // 暗色主题下浅色笔迹在白底图上自动转为深墨色
+        const isLightInk = s.color.toLowerCase() === '#e2e8f0' || s.color.toLowerCase() === '#f8fafc'
+        const override = isLightInk ? '#0f172a' : undefined
+        drawSmoothStroke(ctx, s, pressureSens, override)
+      }
+      for (const st of visibleStamps) {
+        ctx.save()
+        ctx.translate(st.x, st.y)
+        ctx.rotate((st.rotation * Math.PI) / 180)
+        ctx.scale(st.scale, st.scale)
+        drawCircuitSymbol(ctx, st.kind, st.label, st.layer === 'annotation' ? '#dc2626' : '#0f172a')
+        ctx.restore()
+      }
+
+      return out.toDataURL('image/png')
+    },
+    [activeRecord, showAnnotations, settings.canvas.pressureSensitivity]
+  )
+
+  useEffect(() => {
+    registerCanvasSnapshotFn(exportHighContrastSnapshot)
+    return () => registerCanvasSnapshotFn(null)
+  }, [exportHighContrastSnapshot, registerCanvasSnapshotFn])
+
+  // 整笔橡皮擦命中检测
+  const eraseAtWorld = useCallback(
+    (wx: number, wy: number) => {
+      const rec = useAppStore.getState().activeRecord
+      if (!rec) return
+      const radiusSq = (14 / viewport.scale) ** 2
+      const activeVer = rec.activeDraftVersion
+
+      const hitStrokeIds = new Set<string>()
+      for (const s of rec.strokes) {
+        if (s.layer === 'draft' && s.draftVersion !== activeVer) continue
+        if (s.layer === 'annotation' && !showAnnotations) continue
+        const pts = s.points
+        if (pts.length === 1) {
+          const dx = wx - pts[0].x
+          const dy = wy - pts[0].y
+          if (dx * dx + dy * dy <= radiusSq) hitStrokeIds.add(s.id)
+        } else {
+          for (let i = 1; i < pts.length; i++) {
+            if (pointToSegmentDistSq(wx, wy, pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y) <= radiusSq) {
+              hitStrokeIds.add(s.id)
+              break
+            }
+          }
+        }
+      }
+
+      const hitStampIds = new Set<string>()
+      for (const st of rec.stamps) {
+        if (st.layer === 'draft' && st.draftVersion !== activeVer) continue
+        const dx = wx - st.x
+        const dy = wy - st.y
+        if (dx * dx + dy * dy <= 34 * 34) hitStampIds.add(st.id)
+      }
+
+      if (hitStrokeIds.size > 0 || hitStampIds.size > 0) {
+        if (!interactionRef.current.erasedSomething) {
+          pushUndoSnapshot()
+          interactionRef.current.erasedSomething = true
+        }
+        mutateActiveRecord((r) => ({
+          ...r,
+          strokes: r.strokes.filter((s) => !hitStrokeIds.has(s.id)),
+          stamps: r.stamps.filter((st) => !hitStampIds.has(st.id))
+        }))
+      }
+    },
+    [viewport.scale, showAnnotations, pushUndoSnapshot, mutateActiveRecord]
+  )
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!activeRecord) return
+    e.currentTarget.setPointerCapture(e.pointerId)
+
+    const world = screenToWorld(e.clientX, e.clientY)
+
+    // 电路印章落位
+    if (tool === 'stamp' && pendingStamp && e.button === 0) {
+      pushUndoSnapshot()
+      const stamp: CanvasStamp = {
+        id: `st_${Date.now().toString(36)}`,
+        layer: 'draft',
+        draftVersion: activeRecord.activeDraftVersion,
+        kind: pendingStamp.kind,
+        x: world.x,
+        y: world.y,
+        rotation: pendingStamp.rotation,
+        scale: 1,
+        label: pendingStamp.label
+      }
+      mutateActiveRecord((r) => ({ ...r, stamps: [...r.stamps, stamp] }))
+      setTool('pen')
+      return
+    }
+
+    // 解析手写笔尾橡皮擦 / 笔侧键 / 中键 / 空格平移
+    const isBarrelOrRight = e.button === 2 || (e.pointerType === 'pen' && e.buttons === 2)
+    const isPenTailEraser = e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) !== 0)
+    const isMiddle = e.button === 1
+
+    let effectiveMode: 'draw' | 'erase' | 'pan' | 'select' = 'draw'
+    if (isMiddle || spacePressed || tool === 'pan') {
+      effectiveMode = 'pan'
+    } else if (isPenTailEraser || tool === 'eraser') {
+      effectiveMode = 'erase'
+    } else if (isBarrelOrRight) {
+      const mapped = settings.canvas.sideButtonAction
+      effectiveMode = mapped === 'pan' ? 'pan' : mapped === 'region_select' ? 'select' : 'erase'
+    } else if (tool === 'region_select') {
+      effectiveMode = 'select'
+    }
+
+    interactionRef.current = {
+      mode: effectiveMode,
+      pointerId: e.pointerId,
+      startScreenX: e.clientX,
+      startScreenY: e.clientY,
+      startViewX: viewport.x,
+      startViewY: viewport.y,
+      regionStartWorld: world,
+      erasedSomething: false
+    }
+
+    if (effectiveMode === 'select') {
+      setSelectedRegion({ x: world.x, y: world.y, w: 0, h: 0 })
+      return
+    }
+
+    if (effectiveMode === 'erase') {
+      eraseAtWorld(world.x, world.y)
+      return
+    }
+
+    if (effectiveMode === 'draw') {
+      if (selectedRegion) setSelectedRegion(null)
+      const isRed = tool === 'red_pen'
+      const pressure = e.pointerType === 'pen' ? Math.max(0.1, e.pressure || 0.5) : 0.5
+      const firstPt: StrokePoint = { x: world.x, y: world.y, pressure, t: Date.now() }
+      activeStrokeRef.current = {
+        id: `stk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        layer: isRed ? 'annotation' : 'draft',
+        draftVersion: activeRecord.activeDraftVersion,
+        color: isRed ? (isInkTheme ? '#f87171' : '#dc2626') : penColor,
+        baseWidth: isRed ? Math.max(2.2, penWidth) : penWidth,
+        opacity: 1,
+        isStraight: e.shiftKey,
+        points: [firstPt]
+      }
+      drawAll()
+    }
+  }
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    // 零延迟更新 OneNote 风格悬板笔尖点位置（直接改 transform，不触发 React 重渲染）
+    const rect = canvasRef.current?.getBoundingClientRect()
+    if (rect && cursorDotRef.current) {
+      const lx = e.clientX - rect.left
+      const ly = e.clientY - rect.top
+      cursorDotRef.current.style.transform = `translate3d(${lx}px, ${ly}px, 0)`
+      if (!cursorVisible) setCursorVisible(true)
+    }
+
+    const world = screenToWorld(e.clientX, e.clientY)
+    if (tool === 'stamp') {
+      setHoverWorld(world)
+    }
+
+    const inter = interactionRef.current
+    if (inter.mode === 'none' || inter.pointerId !== e.pointerId) return
+
+    if (inter.mode === 'pan') {
+      setViewport((v) => ({
+        ...v,
+        x: inter.startViewX + (e.clientX - inter.startScreenX),
+        y: inter.startViewY + (e.clientY - inter.startScreenY)
+      }))
+      return
+    }
+
+    if (inter.mode === 'select' && inter.regionStartWorld) {
+      const sx = inter.regionStartWorld.x
+      const sy = inter.regionStartWorld.y
+      setSelectedRegion({
+        x: Math.min(sx, world.x),
+        y: Math.min(sy, world.y),
+        w: Math.abs(world.x - sx),
+        h: Math.abs(world.y - sy)
+      })
+      return
+    }
+
+    if (inter.mode === 'erase') {
+      eraseAtWorld(world.x, world.y)
+      return
+    }
+
+    if (inter.mode === 'draw' && activeStrokeRef.current) {
+      const stk = activeStrokeRef.current
+      const pts = stk.points
+      const last = pts[pts.length - 1]
+      const rawP = e.pointerType === 'pen' ? Math.max(0.08, e.pressure || 0.5) : 0.5
+      const smooth = settings.canvas.smoothing
+
+      // 轻微指数平滑，治手抖又不牺牲数位板跟手度
+      const nx = last.x + (world.x - last.x) * (1 - smooth * 0.55)
+      const ny = last.y + (world.y - last.y) * (1 - smooth * 0.55)
+      const np = last.pressure + (rawP - last.pressure) * 0.45
+
+      if (Math.hypot(nx - last.x, ny - last.y) < 0.7) return
+      if (stk.isStraight) {
+        stk.points = [pts[0], { x: world.x, y: world.y, pressure: np, t: Date.now() }]
+      } else {
+        pts.push({ x: nx, y: ny, pressure: np, t: Date.now() })
+      }
+      drawAll()
+    }
+  }
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const inter = interactionRef.current
+    if (inter.pointerId !== e.pointerId) return
+
+    if (inter.mode === 'draw' && activeStrokeRef.current) {
+      const finished = activeStrokeRef.current
+      activeStrokeRef.current = null
+      pushUndoSnapshot()
+      mutateActiveRecord((r) => ({
+        ...r,
+        strokes: [...r.strokes, finished]
+      }))
+    }
+
+    if (inter.mode === 'select') {
+      if (selectedRegion && (selectedRegion.w < 20 || selectedRegion.h < 20)) {
+        setSelectedRegion(null)
+      }
+    }
+
+    interactionRef.current.mode = 'none'
+    interactionRef.current.pointerId = -1
+  }
+
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    e.preventDefault()
+    if (e.ctrlKey || e.metaKey) {
+      const rect = canvasRef.current?.getBoundingClientRect()
+      if (!rect) return
+      const mx = e.clientX - rect.left
+      const my = e.clientY - rect.top
+      const factor = e.deltaY < 0 ? 1.1 : 0.91
+      setViewport((v) => {
+        const nextScale = Math.min(4, Math.max(0.35, v.scale * factor))
+        const ratio = nextScale / v.scale
+        return {
+          scale: nextScale,
+          x: mx - (mx - v.x) * ratio,
+          y: my - (my - v.y) * ratio
+        }
+      })
+    } else {
+      setViewport((v) => ({
+        ...v,
+        x: v.x - e.deltaX,
+        y: v.y - e.deltaY
+      }))
+    }
+  }
+
+  // 局部框选快捷操作（发 AI 查马虎 / 提示 / 讲解 / 复制图）
+  const handleRegionAction = async (action: 'check_careless' | 'hint' | 'explain' | 'copy') => {
+    if (!selectedRegion) return
+    const snap = await exportHighContrastSnapshot(selectedRegion)
+    if (!snap) {
+      showToast('选中区域为空')
+      return
+    }
+    if (action === 'copy') {
+      await window.cwk.copyImageDataUrl(snap)
+      showToast('已将局部草稿高清图复制到剪贴板')
+      setSelectedRegion(null)
+      return
+    }
+    const promptMap = {
+      check_careless: '请重点帮我检查框选的这部分手写推导过程，看看有没有符号、计算或思路上的马虎错误。',
+      hint: '我写到框选的这一步卡住了，请只给我下一步的关键思路提示，先别直接给完整答案。',
+      explain: '请结合题干详细讲解我框选出来的这一部分内容。'
+    }
+    setSelectedRegion(null)
+    setTool('pen')
+    await sendMentor(action, promptMap[action], [{ dataUrl: snap, label: '局部框选手写草稿' }])
+  }
+
+  const regionToolbarPos = selectedRegion
+    ? {
+        left: Math.max(16, Math.min((containerRef.current?.clientWidth || 800) - 340, selectedRegion.x * viewport.scale + viewport.x)),
+        top: Math.max(56, (selectedRegion.y + selectedRegion.h) * viewport.scale + viewport.y + 10)
+      }
+    : null
+
+  const capsuleBtn = (active: boolean) =>
+    `p-2 rounded-xl transition flex items-center justify-center ${
+      active
+        ? 'bg-sky-500/18 text-sky-600 dark:text-sky-300 shadow-inner'
+        : 'hover:bg-slate-500/10 opacity-75 hover:opacity-100'
+    }`
+
+  const useCustomPenCursor =
+    !spacePressed && tool !== 'pan' && tool !== 'region_select'
+  const cursorPreset = settings.canvas.cursorPreset || 'dot'
+  const cursorSize = Math.max(4, Math.min(24, settings.canvas.cursorSize ?? 8))
+  const activeCursorColor =
+    tool === 'red_pen'
+      ? isInkTheme
+        ? '#f87171'
+        : '#dc2626'
+      : tool === 'eraser'
+        ? '#94a3b8'
+        : penColor
+
+  return (
+    <div
+      className="relative flex-1 h-full flex flex-col overflow-hidden"
+      style={{ backgroundColor: 'var(--bg-canvas)' }}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      {/* 画布正上方极简草稿版本标签页（V1 / V2 / + 新建重做） */}
+      {activeRecord && (
+        <div
+          className="h-8 px-3 border-b flex items-center gap-1 shrink-0 z-20 select-none overflow-x-auto"
+          style={{
+            backgroundColor: 'var(--bg-panel)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-primary)'
+          }}
+        >
+          {Array.from({ length: activeRecord.draftVersionCount }, (_, i) => i + 1).map((v) => {
+            const active = v === activeRecord.activeDraftVersion
+            const canDelete = activeRecord.draftVersionCount > 1
+            return (
+              <div
+                key={v}
+                onClick={() => switchDraftVersion(v)}
+                className={`group relative h-full pl-3 ${canDelete ? 'pr-2' : 'pr-3'} text-xs flex items-center gap-1.5 cursor-pointer transition shrink-0 ${
+                  active
+                    ? 'font-semibold text-sky-600 dark:text-sky-300'
+                    : 'opacity-55 hover:opacity-95'
+                }`}
+                title={`切换到第 ${v} 版草稿`}
+              >
+                <span>草稿 V{v}</span>
+                {canDelete && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      deleteDraftVersion(v)
+                    }}
+                    className="p-0.5 rounded hover:bg-rose-500/15 hover:text-rose-500 opacity-45 group-hover:opacity-100 transition"
+                    title={`删除草稿 V${v}`}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+                {active && (
+                  <span className="absolute bottom-0 left-2 right-2 h-[2px] rounded-full bg-sky-500" />
+                )}
+              </div>
+            )
+          })}
+          <button
+            onClick={createNewDraftVersion}
+            className="ml-0.5 px-2 py-0.5 rounded-lg text-xs opacity-60 hover:opacity-100 hover:bg-slate-500/10 flex items-center gap-1 transition shrink-0"
+            title="新建干净草稿标签页（自动隐藏红笔批注便于独立重做）"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>新草稿</span>
+          </button>
+        </div>
+      )}
+
+      {/* 画布主体区域 */}
+      <div ref={containerRef} className="relative flex-1 min-h-0 overflow-hidden">
+        {/* 顶部可折叠多图题干区（无图时零占位） */}
+        <ProblemDock />
+
+        {/* 主压感手写画布（进入绘画区自动隐藏系统鼠标，改为 OneNote 风格笔尖点） */}
+        <canvas
+          ref={canvasRef}
+          className={`w-full h-full block touch-none ${
+            spacePressed || tool === 'pan'
+              ? 'cursor-grab'
+              : tool === 'region_select'
+                ? 'cursor-crosshair'
+                : 'ink-hide-cursor'
+          }`}
+          onPointerEnter={(e) => {
+            const rect = canvasRef.current?.getBoundingClientRect()
+            if (rect && cursorDotRef.current) {
+              cursorDotRef.current.style.transform = `translate3d(${e.clientX - rect.left}px, ${e.clientY - rect.top}px, 0)`
+            }
+            setCursorVisible(true)
+          }}
+          onPointerLeave={() => {
+            setCursorVisible(false)
+            setHoverWorld(null)
+          }}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onWheel={handleWheel}
+        />
+
+        {/* OneNote 风格零延迟悬板笔尖点 */}
+        <div
+          ref={cursorDotRef}
+          className="pointer-events-none absolute top-0 left-0 z-30 will-change-transform"
+          style={{
+            opacity: cursorVisible && useCustomPenCursor ? 1 : 0,
+            transition: 'opacity 80ms ease-out'
+          }}
+        >
+          {tool === 'eraser' ? (
+            <div
+              className="-translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-dashed"
+              style={{
+                width: Math.max(14, cursorSize * 2),
+                height: Math.max(14, cursorSize * 2),
+                borderColor: isInkTheme ? 'rgba(226,232,240,0.85)' : 'rgba(51,65,85,0.75)',
+                backgroundColor: isInkTheme ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.06)'
+              }}
+            />
+          ) : cursorPreset === 'ring' ? (
+            <div
+              className="-translate-x-1/2 -translate-y-1/2 rounded-full border-2"
+              style={{
+                width: cursorSize + 4,
+                height: cursorSize + 4,
+                borderColor: activeCursorColor,
+                boxShadow: isInkTheme ? '0 0 0 1px rgba(0,0,0,0.45)' : '0 0 0 1px rgba(255,255,255,0.75)'
+              }}
+            />
+          ) : cursorPreset === 'crossdot' ? (
+            <div
+              className="-translate-x-1/2 -translate-y-1/2 relative flex items-center justify-center"
+              style={{ width: cursorSize + 14, height: cursorSize + 14 }}
+            >
+              <span
+                className="absolute w-full h-[1.2px] opacity-65"
+                style={{ backgroundColor: activeCursorColor }}
+              />
+              <span
+                className="absolute h-full w-[1.2px] opacity-65"
+                style={{ backgroundColor: activeCursorColor }}
+              />
+              <span
+                className="rounded-full relative"
+                style={{
+                  width: Math.max(3, Math.round(cursorSize * 0.55)),
+                  height: Math.max(3, Math.round(cursorSize * 0.55)),
+                  backgroundColor: activeCursorColor
+                }}
+              />
+            </div>
+          ) : cursorPreset === 'glow' ? (
+            <div
+              className="-translate-x-1/2 -translate-y-1/2 rounded-full"
+              style={{
+                width: cursorSize,
+                height: cursorSize,
+                backgroundColor: tool === 'red_pen' ? '#ef4444' : '#0ea5e9',
+                boxShadow:
+                  tool === 'red_pen'
+                    ? '0 0 0 4px rgba(239, 68, 68, 0.28), 0 0 10px rgba(239, 68, 68, 0.45)'
+                    : '0 0 0 4px rgba(14, 165, 233, 0.28), 0 0 10px rgba(14, 165, 233, 0.45)'
+              }}
+            />
+          ) : (
+            <div
+              className="-translate-x-1/2 -translate-y-1/2 rounded-full"
+              style={{
+                width: cursorSize,
+                height: cursorSize,
+                backgroundColor: activeCursorColor,
+                boxShadow: isInkTheme
+                  ? '0 0 0 1.5px rgba(15, 23, 42, 0.85)'
+                  : '0 0 0 1.5px rgba(255, 255, 255, 0.92)'
+              }}
+            />
+          )}
+        </div>
+
+      {/* 钉在画布上的 AI 公式参考卡片（可拖动） */}
+      {activeRecord?.pinnedCards.map((card) => (
+        <PinnedFormulaCard
+          key={card.id}
+          card={card}
+          onMove={(x, y) => updatePinnedCardPos(card.id, x, y)}
+          onRemove={() => removePinnedCard(card.id)}
+        />
+      ))}
+
+      {/* 局部框选发 AI 悬浮快捷栏 */}
+      {selectedRegion && selectedRegion.w > 20 && selectedRegion.h > 20 && regionToolbarPos && (
+        <div
+          className="absolute z-30 flex items-center gap-1 px-2 py-1.5 rounded-2xl border shadow-lg backdrop-blur-md text-xs"
+          style={{
+            left: regionToolbarPos.left,
+            top: regionToolbarPos.top,
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-primary)'
+          }}
+        >
+          <button
+            onClick={() => void handleRegionAction('check_careless')}
+            className="flex items-center gap-1 px-2.5 py-1 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-300 hover:bg-amber-500/25 font-medium"
+          >
+            <SearchCheck className="w-3.5 h-3.5" />
+            <span>查这块马虎</span>
+          </button>
+          <button
+            onClick={() => void handleRegionAction('hint')}
+            className="flex items-center gap-1 px-2 py-1 rounded-xl hover:bg-slate-500/10"
+          >
+            <Lightbulb className="w-3.5 h-3.5 text-sky-500" />
+            <span>给提示</span>
+          </button>
+          <button
+            onClick={() => void handleRegionAction('explain')}
+            className="flex items-center gap-1 px-2 py-1 rounded-xl hover:bg-slate-500/10"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-violet-500" />
+            <span>讲解</span>
+          </button>
+          <button
+            onClick={() => void handleRegionAction('copy')}
+            className="p-1.5 rounded-xl hover:bg-slate-500/10 opacity-75"
+            title="复制局部图"
+          >
+            <Copy className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={() => setSelectedRegion(null)}
+            className="p-1.5 rounded-xl hover:bg-slate-500/10 opacity-60"
+            title="取消框选"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* 电路印章放置中提示条 */}
+      {tool === 'stamp' && pendingStamp && (
+        <div
+          className="absolute bottom-20 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full border shadow-md text-xs backdrop-blur-md"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-primary)'
+          }}
+        >
+          <span>点击画布放置元件「{pendingStamp.label || pendingStamp.kind}」</span>
+          <button
+            onClick={rotatePendingStamp}
+            className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-600 dark:text-sky-300"
+          >
+            <RotateCw className="w-3 h-3" /> R 旋转 ({pendingStamp.rotation}°)
+          </button>
+          <button onClick={() => setTool('pen')} className="opacity-65 hover:opacity-100">
+            取消
+          </button>
+        </div>
+      )}
+
+      {/* 底部极简浮空笔具胶囊（严控图标数量，零视觉干扰） */}
+      <div
+        className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1 px-2 py-1.5 rounded-2xl border shadow-md backdrop-blur-md"
+        style={{
+          backgroundColor: 'var(--bg-surface)',
+          borderColor: 'var(--border-subtle)',
+          color: 'var(--text-primary)'
+        }}
+      >
+        <button onClick={() => setTool('pen')} className={capsuleBtn(tool === 'pen')} title="压感墨笔（按住 Shift 画直线）">
+          <PenTool className="w-4 h-4" />
+        </button>
+        <button
+          onClick={() => setTool('red_pen')}
+          className={capsuleBtn(tool === 'red_pen')}
+          title="红笔批注层（复习时可一键隐藏）"
+        >
+          <Highlighter className="w-4 h-4 text-rose-500" />
+        </button>
+        <button onClick={() => setTool('eraser')} className={capsuleBtn(tool === 'eraser')} title="整笔橡皮擦">
+          <Eraser className="w-4 h-4" />
+        </button>
+        <button
+          onClick={() => setTool('region_select')}
+          className={capsuleBtn(tool === 'region_select')}
+          title="框选局部草稿直接发给 AI 查马虎"
+        >
+          <Scan className="w-4 h-4" />
+        </button>
+        <button onClick={() => setTool('pan')} className={capsuleBtn(tool === 'pan')} title="拖动画布（或按住 Space 拖动）">
+          <Hand className="w-4 h-4" />
+        </button>
+
+        <div className="w-px h-5 mx-1 bg-slate-400/25" />
+
+        <button
+          onClick={undo}
+          disabled={undoStack.length === 0}
+          className="p-2 rounded-xl hover:bg-slate-500/10 disabled:opacity-30"
+          title="撤销 (Ctrl+Z)"
+        >
+          <Undo2 className="w-4 h-4" />
+        </button>
+        <button
+          onClick={redo}
+          disabled={redoStack.length === 0}
+          className="p-2 rounded-xl hover:bg-slate-500/10 disabled:opacity-30"
+          title="重做 (Ctrl+Y)"
+        >
+          <Redo2 className="w-4 h-4" />
+        </button>
+
+        <div className="w-px h-5 mx-1 bg-slate-400/25" />
+
+        <button
+          onClick={toggleShowAnnotations}
+          className={capsuleBtn(!showAnnotations)}
+          title={showAnnotations ? '隐藏红笔批注层（独立重做）' : '显示红笔批注层'}
+        >
+          {showAnnotations ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4 text-amber-500" />}
+        </button>
+
+        <button
+          onClick={() => setActiveModal('command')}
+          className="ml-0.5 flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 text-xs font-medium hover:opacity-90"
+          title="按需呼出隐藏理科工具与记忆库 (Ctrl+K)"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>工具</span>
+        </button>
+      </div>
+
+      {/* 右下角极低调缩放指示（点击归位） */}
+      <button
+        onDoubleClick={() => setViewport({ x: 0, y: 0, scale: 1 })}
+        onClick={() => setViewport({ x: 0, y: 0, scale: 1 })}
+        className="absolute bottom-4 right-4 z-10 px-2 py-1 rounded-lg text-[11px] opacity-45 hover:opacity-90 transition"
+        style={{ color: 'var(--text-secondary)' }}
+        title="点击重置画布视角"
+      >
+        {Math.round(viewport.scale * 100)}%
+      </button>
+      </div>
+    </div>
+  )
+}
+
+const PinnedFormulaCard: React.FC<{
+  card: { id: string; x: number; y: number; width: number; title: string; markdown: string }
+  onMove: (x: number, y: number) => void
+  onRemove: () => void
+}> = ({ card, onMove, onRemove }) => {
+  const dragRef = useRef<{ dragging: boolean; sx: number; sy: number; ox: number; oy: number }>({
+    dragging: false,
+    sx: 0,
+    sy: 0,
+    ox: 0,
+    oy: 0
+  })
+
+  return (
+    <div
+      className="absolute z-20 rounded-xl border shadow-md backdrop-blur-md"
+      style={{
+        left: card.x,
+        top: card.y,
+        width: card.width,
+        backgroundColor: 'var(--bg-surface)',
+        borderColor: 'var(--border-subtle)',
+        color: 'var(--text-primary)'
+      }}
+    >
+      <div
+        className="flex items-center justify-between px-2.5 py-1.5 border-b cursor-move text-xs font-medium select-none"
+        style={{ borderColor: 'var(--border-subtle)' }}
+        onPointerDown={(e) => {
+          e.currentTarget.setPointerCapture(e.pointerId)
+          dragRef.current = { dragging: true, sx: e.clientX, sy: e.clientY, ox: card.x, oy: card.y }
+        }}
+        onPointerMove={(e) => {
+          if (!dragRef.current.dragging) return
+          onMove(
+            dragRef.current.ox + (e.clientX - dragRef.current.sx),
+            dragRef.current.oy + (e.clientY - dragRef.current.sy)
+          )
+        }}
+        onPointerUp={() => {
+          dragRef.current.dragging = false
+        }}
+      >
+        <span className="truncate">{card.title}</span>
+        <button onClick={onRemove} className="p-0.5 rounded hover:bg-slate-500/15 opacity-60 hover:opacity-100">
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+      <div className="px-2.5 py-2 max-h-52 overflow-y-auto text-xs select-text">
+        <MarkdownMath content={card.markdown} />
+      </div>
+    </div>
+  )
+}

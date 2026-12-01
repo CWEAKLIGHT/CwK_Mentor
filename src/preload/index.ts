@@ -1,0 +1,136 @@
+import { contextBridge, ipcRenderer } from 'electron'
+import type {
+  AcpConnectionStatus,
+  AppSettings,
+  GalleryItem,
+  MasteryLevel,
+  MentorStreamEvent,
+  SendMentorPayload,
+  StudyRecord,
+  StudyRecordSummary,
+  SubjectId,
+  TestConnectionResult,
+  VectorSearchHit
+} from '../shared/types'
+
+export interface CwkApiBridge {
+  getSettings(): Promise<AppSettings>
+  saveSettings(settings: AppSettings): Promise<AppSettings>
+  setAlwaysOnTop(flag: boolean): Promise<boolean>
+  getVaultPath(): Promise<string>
+  openVaultFolder(): Promise<boolean>
+  toggleFloatBall(): Promise<boolean>
+  setOverlaySubject(subjectId: SubjectId, subjectName: string): Promise<boolean>
+
+  listGallery(subject: SubjectId): Promise<GalleryItem[]>
+  addGallery(subject: SubjectId, dataUrl: string, caption?: string): Promise<GalleryItem>
+  deleteGallery(id: string): Promise<boolean>
+  onGalleryUpdated(cb: (item: GalleryItem) => void): () => void
+
+  triggerCapture(): Promise<string | null>
+  copyImageDataUrl(dataUrl: string): Promise<boolean>
+  readClipboardImage(): Promise<string | null>
+  onCapturedImage(cb: (dataUrl: string) => void): () => void
+
+  saveAsset(dataUrl: string, prefix?: string): Promise<string>
+  readAsset(assetName: string): Promise<string | null>
+
+  listRecords(subject?: SubjectId): Promise<StudyRecordSummary[]>
+  getRecord(id: string): Promise<StudyRecord | null>
+  createRecord(subject?: SubjectId, title?: string): Promise<StudyRecord>
+  saveRecord(record: StudyRecord): Promise<StudyRecord>
+  patchRecord(
+    id: string,
+    patch: Partial<{
+      title: string
+      subject: SubjectId
+      tags: string[]
+      pitfalls: string[]
+      summary: string
+      problemText: string
+      mastery: MasteryLevel
+    }>
+  ): Promise<StudyRecord | null>
+  deleteRecord(id: string): Promise<boolean>
+  onRecordExternalUpdated(cb: (recordId: string) => void): () => void
+
+  semanticSearch(
+    query: string,
+    options?: { subject?: SubjectId; topK?: number; excludeRecordId?: string }
+  ): Promise<VectorSearchHit[]>
+  indexRecord(recordId: string, force?: boolean): Promise<boolean>
+  reindexAll(): Promise<{ indexed: number; failed: number; errors: string[] }>
+  testEmbedding(settings?: AppSettings): Promise<TestConnectionResult>
+
+  testApi(settings?: AppSettings): Promise<TestConnectionResult>
+  getAcpStatus(): Promise<AcpConnectionStatus>
+  connectAcp(profileId?: string): Promise<AcpConnectionStatus>
+  disconnectAcp(): Promise<void>
+
+  sendMentorMessage(payload: SendMentorPayload): Promise<{ accepted: boolean }>
+  stopMentorMessage(requestId: string, recordId?: string): Promise<boolean>
+  onMentorStream(cb: (event: MentorStreamEvent) => void): () => void
+}
+
+const api: CwkApiBridge = {
+  getSettings: () => ipcRenderer.invoke('cwk:get-settings'),
+  saveSettings: (s) => ipcRenderer.invoke('cwk:save-settings', s),
+  setAlwaysOnTop: (flag) => ipcRenderer.invoke('cwk:set-always-on-top', flag),
+  getVaultPath: () => ipcRenderer.invoke('cwk:get-vault-path'),
+  openVaultFolder: () => ipcRenderer.invoke('cwk:open-vault-folder'),
+  toggleFloatBall: () => ipcRenderer.invoke('cwk:toggle-float-ball'),
+  setOverlaySubject: (id, name) => ipcRenderer.invoke('cwk:set-overlay-subject', id, name),
+
+  listGallery: (subject) => ipcRenderer.invoke('cwk:list-gallery', subject),
+  addGallery: (subject, dataUrl, caption) => ipcRenderer.invoke('cwk:add-gallery', subject, dataUrl, caption),
+  deleteGallery: (id) => ipcRenderer.invoke('cwk:delete-gallery', id),
+  onGalleryUpdated: (cb) => {
+    const handler = (_e: Electron.IpcRendererEvent, item: GalleryItem) => cb(item)
+    ipcRenderer.on('cwk:gallery-updated', handler)
+    return () => ipcRenderer.removeListener('cwk:gallery-updated', handler)
+  },
+
+  triggerCapture: () => ipcRenderer.invoke('cwk:trigger-capture'),
+  copyImageDataUrl: (d) => ipcRenderer.invoke('cwk:copy-image-dataurl', d),
+  readClipboardImage: () => ipcRenderer.invoke('cwk:read-clipboard-image'),
+  onCapturedImage: (cb) => {
+    const handler = (_e: Electron.IpcRendererEvent, dataUrl: string) => cb(dataUrl)
+    ipcRenderer.on('cwk:captured-image', handler)
+    return () => ipcRenderer.removeListener('cwk:captured-image', handler)
+  },
+
+  saveAsset: (d, prefix) => ipcRenderer.invoke('cwk:save-asset', d, prefix),
+  readAsset: (name) => ipcRenderer.invoke('cwk:read-asset', name),
+
+  listRecords: (subj) => ipcRenderer.invoke('cwk:list-records', subj),
+  getRecord: (id) => ipcRenderer.invoke('cwk:get-record', id),
+  createRecord: (subj, title) => ipcRenderer.invoke('cwk:create-record', subj, title),
+  saveRecord: (rec) => ipcRenderer.invoke('cwk:save-record', rec),
+  patchRecord: (id, patch) => ipcRenderer.invoke('cwk:patch-record', id, patch),
+  deleteRecord: (id) => ipcRenderer.invoke('cwk:delete-record', id),
+  onRecordExternalUpdated: (cb) => {
+    const handler = (_e: Electron.IpcRendererEvent, recordId: string) => cb(recordId)
+    ipcRenderer.on('cwk:record-external-updated', handler)
+    return () => ipcRenderer.removeListener('cwk:record-external-updated', handler)
+  },
+
+  semanticSearch: (q, opts) => ipcRenderer.invoke('cwk:semantic-search', q, opts),
+  indexRecord: (id, force) => ipcRenderer.invoke('cwk:index-record', id, force),
+  reindexAll: () => ipcRenderer.invoke('cwk:reindex-all'),
+  testEmbedding: (s) => ipcRenderer.invoke('cwk:test-embedding', s),
+
+  testApi: (s) => ipcRenderer.invoke('cwk:test-api', s),
+  getAcpStatus: () => ipcRenderer.invoke('cwk:acp-status'),
+  connectAcp: (profileId) => ipcRenderer.invoke('cwk:acp-connect', profileId),
+  disconnectAcp: () => ipcRenderer.invoke('cwk:acp-disconnect'),
+
+  sendMentorMessage: (payload) => ipcRenderer.invoke('cwk:mentor-send', payload),
+  stopMentorMessage: (reqId, recId) => ipcRenderer.invoke('cwk:mentor-stop', reqId, recId),
+  onMentorStream: (cb) => {
+    const handler = (_e: Electron.IpcRendererEvent, ev: MentorStreamEvent) => cb(ev)
+    ipcRenderer.on('cwk:mentor-stream', handler)
+    return () => ipcRenderer.removeListener('cwk:mentor-stream', handler)
+  }
+}
+
+contextBridge.exposeInMainWorld('cwk', api)

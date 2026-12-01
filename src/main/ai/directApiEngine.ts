@@ -1,0 +1,309 @@
+import crypto from 'crypto'
+import type {
+  AppSettings,
+  MentorStreamEvent,
+  SendMentorPayload,
+  StudyRecord,
+  TestConnectionResult,
+  ToolEventBadge,
+  VectorSearchHit
+} from '../../shared/types'
+import type { VaultStore } from '../vault/vaultStore'
+import { requestJson, requestSseStream } from './httpProxy'
+import { executeMemoryTool, MEMORY_OPENAI_TOOLS } from './memoryTools'
+import { buildSystemPrompt } from './prompts'
+
+interface OpenAiToolCallAcc {
+  id: string
+  name: string
+  arguments: string
+}
+
+function resolveChatCompletionsUrl(baseUrl: string): string {
+  const clean = baseUrl.trim().replace(/\/+$/, '')
+  if (clean.endsWith('/chat/completions')) return clean
+  return `${clean}/chat/completions`
+}
+
+function resolveModelsUrl(baseUrl: string): string {
+  const clean = baseUrl.trim().replace(/\/+$/, '')
+  if (clean.endsWith('/chat/completions')) {
+    return clean.replace(/\/chat\/completions$/, '/models')
+  }
+  return `${clean}/models`
+}
+
+export async function testDirectApiConnection(settings: AppSettings): Promise<TestConnectionResult> {
+  const { api } = settings
+  if (!api.baseUrl.trim()) {
+    return { ok: false, latencyMs: 0, message: '请先填写 API Base URL' }
+  }
+  if (!api.apiKey.trim()) {
+    return { ok: false, latencyMs: 0, message: '请先填写 API Key' }
+  }
+  const t0 = Date.now()
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${api.apiKey.trim()}`
+  }
+
+  try {
+    const res = await requestJson<{ data?: Array<{ id: string }> }>({
+      url: resolveModelsUrl(api.baseUrl),
+      method: 'GET',
+      headers,
+      proxy: api.proxy,
+      timeoutMs: 15_000
+    })
+    const count = Array.isArray(res.data?.data) ? res.data.data.length : 0
+    return {
+      ok: true,
+      latencyMs: Date.now() - t0,
+      message: `API 连通成功${api.proxy.enabled ? `（已走代理 ${api.proxy.url}）` : '（直连）'}${count ? `，可用模型 ${count} 个` : ''}`
+    }
+  } catch (err) {
+    // 某些中转站不开放 /models，回退做一个极小 token 的 /chat/completions 探测
+    try {
+      await requestJson({
+        url: resolveChatCompletionsUrl(api.baseUrl),
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model: api.model || 'gpt-4o-mini',
+          max_tokens: 5,
+          messages: [{ role: 'user', content: 'ping' }]
+        }),
+        proxy: api.proxy,
+        timeoutMs: 15_000
+      })
+      return {
+        ok: true,
+        latencyMs: Date.now() - t0,
+        message: `Chat 接口连通成功${api.proxy.enabled ? `（已走代理 ${api.proxy.url}）` : '（直连）'}`
+      }
+    } catch (err2) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - t0,
+        message: err2 instanceof Error ? err2.message : err instanceof Error ? err.message : '连接失败'
+      }
+    }
+  }
+}
+
+export async function runDirectApiTurn(params: {
+  settings: AppSettings
+  vault: VaultStore
+  record: StudyRecord
+  payload: SendMentorPayload
+  ragHits: VectorSearchHit[]
+  signal: AbortSignal
+  emit: (event: MentorStreamEvent) => void
+}): Promise<{ content: string; thinking: string; toolEvents: ToolEventBadge[] }> {
+  const { settings, vault, record, payload, ragHits, signal, emit } = params
+  const { api } = settings
+  if (!api.baseUrl.trim() || !api.apiKey.trim()) {
+    throw new Error('请先在设置中配置 Direct API 的 Base URL 和 API Key')
+  }
+
+  const url = resolveChatCompletionsUrl(api.baseUrl)
+  const systemPrompt = buildSystemPrompt(record, payload.mode, settings.customSystemPrompt, ragHits, {
+    memoryToolsEnabled: api.enableMemoryTools,
+    subjects: settings.subjects
+  })
+
+  // 组装上下文历史（最近 12 条文本历史，控制 token）
+  const historyMsgs: Array<Record<string, any>> = record.messages
+    .slice(-12)
+    .filter((m) => m.role === 'user' || m.role === 'assistant')
+    .map((m) => ({
+      role: m.role,
+      content: m.content
+    }))
+
+  // 组装本轮用户消息（文本 + 多图）
+  const images = payload.imagesBase64 || []
+  let currentUserContent: any = payload.userText
+  if (images.length > 0) {
+    currentUserContent = [
+      { type: 'text', text: payload.userText },
+      ...images.map((img) => ({
+        type: 'image_url',
+        image_url: { url: img.dataUrl }
+      }))
+    ]
+  }
+
+  const messages: Array<Record<string, any>> = [
+    { role: 'system', content: systemPrompt },
+    ...historyMsgs,
+    { role: 'user', content: currentUserContent }
+  ]
+
+  let fullContent = ''
+  let fullThinking = ''
+  const toolEvents: ToolEventBadge[] = []
+
+  // 最多允许 5 轮 Tool Calling（AI 查历史 -> 读档案 -> 改保存内容 -> 输出回答）
+  for (let round = 0; round < 5; round++) {
+    const bodyObj: Record<string, any> = {
+      model: api.model || 'gpt-4o',
+      messages,
+      temperature: api.temperature ?? 0.3,
+      max_tokens: api.maxTokens ?? 4096,
+      stream: true
+    }
+    if (api.enableMemoryTools) {
+      bodyObj.tools = MEMORY_OPENAI_TOOLS
+      bodyObj.tool_choice = 'auto'
+    }
+
+    let roundText = ''
+    const toolCallsByIndex = new Map<number, OpenAiToolCallAcc>()
+
+    await requestSseStream(
+      {
+        url,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${api.apiKey.trim()}`
+        },
+        body: JSON.stringify(bodyObj),
+        proxy: api.proxy,
+        signal,
+        timeoutMs: 120_000
+      },
+      (rawData) => {
+        if (rawData === '[DONE]') return
+        let chunk: any
+        try {
+          chunk = JSON.parse(rawData)
+        } catch {
+          return
+        }
+        const delta = chunk?.choices?.[0]?.delta
+        if (!delta) return
+
+        // 兼容 DeepSeek / OpenAI reasoning_content
+        const reasoning = delta.reasoning_content || delta.thinking
+        if (typeof reasoning === 'string' && reasoning) {
+          fullThinking += reasoning
+          emit({
+            requestId: payload.requestId,
+            recordId: payload.recordId,
+            type: 'thinking',
+            text: reasoning
+          })
+        }
+
+        if (typeof delta.content === 'string' && delta.content) {
+          roundText += delta.content
+          fullContent += delta.content
+          emit({
+            requestId: payload.requestId,
+            recordId: payload.recordId,
+            type: 'delta',
+            text: delta.content
+          })
+        }
+
+        if (Array.isArray(delta.tool_calls)) {
+          for (const tc of delta.tool_calls) {
+            const idx = typeof tc.index === 'number' ? tc.index : 0
+            const prev = toolCallsByIndex.get(idx) || {
+              id: tc.id || `call_${crypto.randomBytes(4).toString('hex')}`,
+              name: '',
+              arguments: ''
+            }
+            if (tc.id) prev.id = tc.id
+            if (tc.function?.name) prev.name += tc.function.name
+            if (tc.function?.arguments) prev.arguments += tc.function.arguments
+            toolCallsByIndex.set(idx, prev)
+          }
+        }
+      }
+    )
+
+    const toolCalls = Array.from(toolCallsByIndex.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([, v]) => v)
+      .filter((tc) => tc.name)
+
+    if (toolCalls.length === 0) {
+      break
+    }
+
+    // 将 assistant 的 tool_calls 压入消息栈
+    messages.push({
+      role: 'assistant',
+      content: roundText || null,
+      tool_calls: toolCalls.map((tc) => ({
+        id: tc.id,
+        type: 'function',
+        function: { name: tc.name, arguments: tc.arguments }
+      }))
+    })
+
+    // 逐个执行记忆读写工具
+    for (const tc of toolCalls) {
+      const badge: ToolEventBadge = {
+        id: tc.id,
+        toolName: tc.name,
+        summary: `执行 ${tc.name}...`,
+        status: 'running'
+      }
+      toolEvents.push(badge)
+      emit({
+        requestId: payload.requestId,
+        recordId: payload.recordId,
+        type: 'tool_start',
+        toolEvent: { ...badge }
+      })
+
+      try {
+        const execRes = await executeMemoryTool(vault, payload.recordId, tc.name, tc.arguments)
+        badge.summary = execRes.summary
+        badge.status = 'done'
+        badge.recordId = execRes.mutatedRecordId
+        emit({
+          requestId: payload.requestId,
+          recordId: payload.recordId,
+          type: 'tool_end',
+          toolEvent: { ...badge }
+        })
+        if (execRes.mutatedRecordId) {
+          emit({
+            requestId: payload.requestId,
+            recordId: payload.recordId,
+            type: 'record_mutated',
+            mutatedRecordId: execRes.mutatedRecordId
+          })
+        }
+        messages.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: execRes.outputJson
+        })
+      } catch (err) {
+        badge.summary = `${tc.name} 失败: ${err instanceof Error ? err.message : String(err)}`
+        badge.status = 'error'
+        emit({
+          requestId: payload.requestId,
+          recordId: payload.recordId,
+          type: 'tool_end',
+          toolEvent: { ...badge }
+        })
+        messages.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: JSON.stringify({ error: badge.summary })
+        })
+      }
+    }
+  }
+
+  return { content: fullContent, thinking: fullThinking, toolEvents }
+}

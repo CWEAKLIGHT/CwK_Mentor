@@ -1,0 +1,328 @@
+import fs from 'fs'
+import http from 'http'
+import os from 'os'
+import path from 'path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { analyzeMatrix, evaluatePhasorExpression } from '../src/shared/mathTools'
+import { updateSm2Schedule } from '../src/shared/sm2'
+import { createDefaultSettings } from '../src/shared/defaults'
+import { VaultStore } from '../src/main/vault/vaultStore'
+import { executeMemoryTool } from '../src/main/ai/memoryTools'
+import { runDirectApiTurn, testDirectApiConnection } from '../src/main/ai/directApiEngine'
+import { AcpClientManager } from '../src/main/ai/acpEngine'
+
+const tempDirs: string[] = []
+function makeTempVault(): VaultStore {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cwk-mentor-test-'))
+  tempDirs.push(dir)
+  return new VaultStore(dir)
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const d = tempDirs.pop()!
+    try {
+      fs.rmSync(d, { recursive: true, force: true, maxRetries: 6, retryDelay: 80 })
+    } catch {
+      // Windows 临时目录释放延迟兜底
+    }
+  }
+})
+
+describe('理工科离线计算核心', () => {
+  it('复数与相量计算支持极坐标、直角坐标与并联运算符 //', () => {
+    // 10 // 10 = 5
+    const r1 = evaluatePhasorExpression('10 // 10')
+    expect(r1.real).toBeCloseTo(5, 4)
+    expect(r1.imag).toBeCloseTo(0, 4)
+
+    // 10∠30° => 8.6603 + j5
+    const r2 = evaluatePhasorExpression('10∠30°')
+    expect(r2.real).toBeCloseTo(8.66025, 3)
+    expect(r2.imag).toBeCloseTo(5, 3)
+    expect(r2.magnitude).toBeCloseTo(10, 4)
+    expect(r2.angleDeg).toBeCloseTo(30, 3)
+
+    // (6+j8) 的模为 10
+    const r3 = evaluatePhasorExpression('(3+j4) * 2')
+    expect(r3.magnitude).toBeCloseTo(10, 4)
+  })
+
+  it('矩阵分析输出正确秩、行列式、逆矩阵及 RREF 分步过程', () => {
+    const res = analyzeMatrix([
+      [2, 1],
+      [5, 3]
+    ])
+    expect(res.rank).toBe(2)
+    expect(res.determinant).toBeCloseTo(1, 5)
+    expect(res.rref).toEqual([
+      [1, 0],
+      [0, 1]
+    ])
+    expect(res.inverse?.[0][0]).toBeCloseTo(3, 5)
+    expect(res.inverse?.[0][1]).toBeCloseTo(-1, 5)
+    expect(res.steps.length).toBeGreaterThan(2)
+  })
+
+  it('SM-2 错题调度根据掌握质量更新复习间隔', () => {
+    const base = { repetitions: 0, intervalDays: 0, easeFactor: 2.5, dueAt: 0 }
+    const r1 = updateSm2Schedule(base, 4, 1_000_000)
+    expect(r1.mastery).toBe('good')
+    expect(r1.review.intervalDays).toBe(1)
+
+    const r2 = updateSm2Schedule(r1.review, 2, 2_000_000)
+    expect(r2.mastery).toBe('careless')
+    expect(r2.review.repetitions).toBe(0)
+  })
+})
+
+describe('自动历史存储、Embedding 向量 API 与 AI 记忆工具', () => {
+  it('支持 Embedding API 向量化、语义检索与 AI 工具读写修改保存', async () => {
+    // 起一个本地 Mock Embedding 服务器
+    const embedServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        const text: string = String(body.input || '')
+        // 根据关键词生成可区分的 3 维语义向量
+        const vec = [
+          text.includes('戴维南') || text.includes('受控源') ? 1 : 0.05,
+          text.includes('特征值') || text.includes('矩阵') ? 1 : 0.05,
+          text.includes('积分') || text.includes('中值') ? 1 : 0.05
+        ]
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ data: [{ embedding: vec }] }))
+      })
+    })
+
+    await new Promise<void>((resolve) => embedServer.listen(0, '127.0.0.1', resolve))
+    const port = (embedServer.address() as any).port
+
+    try {
+      const vault = makeTempVault()
+      const settings = createDefaultSettings()
+      settings.embedding.enabled = true
+      settings.embedding.reuseApiAuth = false
+      settings.embedding.baseUrl = `http://127.0.0.1:${port}/v1`
+      settings.embedding.apiKey = 'test-emb-key'
+      settings.embedding.model = 'mock-embed'
+      vault.saveSettings(settings)
+
+      const rec1 = vault.createRecord('circuits', '含受控源戴维南等效电路')
+      const rec2 = vault.createRecord('linear_algebra', '实对称矩阵特征值正交对角化')
+
+      // AI 工具直接修改并保存 rec1 内容
+      const upd = await executeMemoryTool(
+        vault,
+        rec1.id,
+        'update_study_record',
+        JSON.stringify({
+          recordId: rec1.id,
+          summary: '求等效电阻时独立源置零，受控源保留并外加测试源。',
+          pitfalls: ['受控源误置零'],
+          tags: ['戴维南等效', '受控源']
+        })
+      )
+      expect(upd.mutatedRecordId).toBe(rec1.id)
+
+      await vault.indexRecordEmbedding(rec1.id, true)
+      await vault.indexRecordEmbedding(rec2.id, true)
+
+      const hits = await vault.semanticSearch('戴维南受控源等效电阻怎么算', { topK: 2 })
+      expect(hits.length).toBeGreaterThan(0)
+      expect(hits[0].recordId).toBe(rec1.id)
+      expect(hits[0].method).toBe('vector')
+
+      const readRes = await executeMemoryTool(
+        vault,
+        rec1.id,
+        'read_study_record',
+        JSON.stringify({ recordId: rec1.id })
+      )
+      expect(readRes.outputJson).toContain('受控源误置零')
+    } finally {
+      embedServer.close()
+    }
+  })
+
+  it('Direct API 流式 SSE 支持 Tool Calling 自动修改保存历史记录', async () => {
+    let callCount = 0
+    const mockApi = http.createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        callCount++
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        if (callCount === 1) {
+          // 第一轮：AI 主动调用 update_study_record 修改保存笔记
+          const args = JSON.stringify({
+            summary: '移项时负号已修正，最终解为 x=3。',
+            pitfalls: ['移项漏变号']
+          })
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      { index: 0, id: 'call_1', function: { name: 'update_study_record', arguments: args } }
+                    ]
+                  }
+                }
+              ]
+            })}\n\n`
+          )
+          res.write('data: [DONE]\n\n')
+          res.end()
+        } else {
+          // 第二轮：流式回复学生
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [{ delta: { content: '我已帮你定位移项符号马虎，' } }]
+            })}\n\n`
+          )
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [{ delta: { content: '并把防坑点保存进笔记啦！' } }]
+            })}\n\n`
+          )
+          res.write('data: [DONE]\n\n')
+          res.end()
+        }
+      })
+    })
+
+    await new Promise<void>((resolve) => mockApi.listen(0, '127.0.0.1', resolve))
+    const port = (mockApi.address() as any).port
+
+    try {
+      const vault = makeTempVault()
+      const settings = createDefaultSettings()
+      settings.api.baseUrl = `http://127.0.0.1:${port}/v1`
+      settings.api.apiKey = 'sk-mock'
+      settings.api.proxy.enabled = false
+      settings.api.enableMemoryTools = true
+      vault.saveSettings(settings)
+
+      const rec = vault.createRecord('calculus', '一元方程草稿')
+      const events: string[] = []
+      const turn = await runDirectApiTurn({
+        settings,
+        vault,
+        record: rec,
+        payload: {
+          requestId: 'req_1',
+          recordId: rec.id,
+          mode: 'check_careless',
+          userText: '帮我查一下草稿有没有马虎并顺手记录下来'
+        },
+        ragHits: [],
+        signal: new AbortController().signal,
+        emit: (ev) => events.push(ev.type)
+      })
+
+      expect(turn.content).toContain('防坑点保存进笔记')
+      expect(events).toContain('record_mutated')
+      const reloaded = vault.getRecord(rec.id)!
+      expect(reloaded.pitfalls).toContain('移项漏变号')
+      expect(reloaded.summary).toContain('x=3')
+    } finally {
+      mockApi.close()
+    }
+  })
+
+  it('ACP 客户端完成握手、图像块传输、流式回复与笔记回写同步', async () => {
+    const vault = makeTempVault()
+    const rec = vault.createRecord('circuits', 'ACP 戴维南测试题')
+    const settings = createDefaultSettings()
+    settings.activeEngine = 'acp'
+    settings.acp.activeProfileId = 'mock-acp'
+    settings.acp.profiles = [
+      {
+        id: 'mock-acp',
+        name: 'Mock ACP',
+        command: process.execPath,
+        args: [path.resolve(__dirname, 'mock-acp-agent.mjs')],
+        cwd: vault.rootDir,
+        env: {},
+        inheritProxy: false
+      }
+    ]
+    vault.saveSettings(settings)
+
+    const acp = new AcpClientManager(vault)
+    try {
+      const status = await acp.connect(settings.acp.profiles[0])
+      expect(status.connected).toBe(true)
+      expect(status.supportsImage).toBe(true)
+
+      const tinyPng =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+
+      const res = await acp.runPromptTurn({
+        settings,
+        record: rec,
+        payload: {
+          requestId: 'req_acp',
+          recordId: rec.id,
+          mode: 'check_careless',
+          userText: '请看图核对我的推导并更新笔记',
+          imagesBase64: [{ dataUrl: tinyPng, label: '手写草稿' }]
+        },
+        ragHits: [],
+        signal: new AbortController().signal,
+        emit: () => {}
+      })
+
+      expect(res.content).toContain('收到图像+文本')
+      const synced = vault.getRecord(rec.id)!
+      expect(synced.summary).toContain('受控源置零时不可移除受控源本身')
+    } finally {
+      await acp.disconnect()
+    }
+  })
+
+  it('Direct API 本地代理开关启用后真实通过本地代理端口路由', async () => {
+    let proxyHitCount = 0
+    const mockProxy = http.createServer((req, res) => {
+      proxyHitCount++
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ data: [{ id: 'proxied-model' }] }))
+    })
+    await new Promise<void>((resolve) => mockProxy.listen(0, '127.0.0.1', resolve))
+    const proxyPort = (mockProxy.address() as any).port
+
+    try {
+      const settings = createDefaultSettings()
+      settings.api.baseUrl = 'http://example.invalid/v1'
+      settings.api.apiKey = 'sk-proxy-test'
+      settings.api.proxy = { enabled: true, url: `http://127.0.0.1:${proxyPort}` }
+
+      const res = await testDirectApiConnection(settings)
+      expect(res.ok).toBe(true)
+      expect(proxyHitCount).toBe(1)
+      expect(res.message).toContain('已走代理')
+    } finally {
+      mockProxy.close()
+    }
+  })
+
+  it('分科图库按日期自动归档且不同科目严格不通用', () => {
+    const vault = makeTempVault()
+    const tinyPng =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+
+    const g1 = vault.addGalleryItem('circuits', tinyPng, '戴维南全屏批注')
+    const g2 = vault.addGalleryItem('calculus', tinyPng, '中值定理全屏批注')
+
+    expect(g1.dateKey).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+    expect(vault.listGallery('circuits').map((i) => i.id)).toEqual([g1.id])
+    expect(vault.listGallery('calculus').map((i) => i.id)).toEqual([g2.id])
+    expect(vault.listGallery('linear_algebra')).toHaveLength(0)
+
+    expect(vault.deleteGalleryItem(g1.id)).toBe(true)
+    expect(vault.listGallery('circuits')).toHaveLength(0)
+    expect(vault.listGallery('calculus')).toHaveLength(1)
+  })
+})

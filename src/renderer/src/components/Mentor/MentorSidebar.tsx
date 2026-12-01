@@ -1,0 +1,490 @@
+import React, { useEffect, useRef, useState } from 'react'
+import {
+  SearchCheck,
+  Lightbulb,
+  Sparkles,
+  Send,
+  Square,
+  Pin,
+  Camera,
+  Database,
+  ChevronDown,
+  ChevronRight,
+  CheckCircle2,
+  Loader2,
+  AlertCircle,
+  Images,
+  X
+} from 'lucide-react'
+import type { MentorActionMode, ToolEventBadge } from '../../../../shared/types'
+import { useAppStore } from '../../store/useAppStore'
+import { MarkdownMath } from '../Canvas/MarkdownMath'
+
+export const MentorSidebar: React.FC = () => {
+  const activeRecord = useAppStore((s) => s.activeRecord)
+  const settings = useAppStore((s) => s.settings)
+  const acpStatus = useAppStore((s) => s.acpStatus)
+  const mentorOpen = useAppStore((s) => s.mentorOpen)
+  const streamingRequestId = useAppStore((s) => s.streamingRequestId)
+  const streamingText = useAppStore((s) => s.streamingText)
+  const streamingThinking = useAppStore((s) => s.streamingThinking)
+  const streamingTools = useAppStore((s) => s.streamingTools)
+  const pendingDraftImage = useAppStore((s) => s.pendingDraftImage)
+  const pendingAttachments = useAppStore((s) => s.pendingAttachments)
+  const galleryItems = useAppStore((s) => s.galleryItems)
+
+  const sendMentor = useAppStore((s) => s.sendMentor)
+  const stopMentor = useAppStore((s) => s.stopMentor)
+  const setActiveModal = useAppStore((s) => s.setActiveModal)
+  const pinCardToCanvas = useAppStore((s) => s.pinCardToCanvas)
+  const addProblemImage = useAppStore((s) => s.addProblemImage)
+  const setPendingDraftImage = useAppStore((s) => s.setPendingDraftImage)
+  const removePendingAttachment = useAppStore((s) => s.removePendingAttachment)
+  const openRecord = useAppStore((s) => s.openRecord)
+  const updateSettings = useAppStore((s) => s.updateSettings)
+
+  const [input, setInput] = useState('')
+  const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({})
+  const [sidebarWidth, setSidebarWidth] = useState(settings.canvas.mentorWidth || 430)
+  const [inputHeight, setInputHeight] = useState(112)
+  const listRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (settings.canvas.mentorWidth) {
+      setSidebarWidth(settings.canvas.mentorWidth)
+    }
+  }, [settings.canvas.mentorWidth])
+
+  useEffect(() => {
+    if (listRef.current) {
+      listRef.current.scrollTop = listRef.current.scrollHeight
+    }
+  }, [activeRecord?.messages.length, streamingText, streamingThinking, streamingTools.length])
+
+  if (!mentorOpen || !activeRecord) return null
+
+  const isStreaming = Boolean(streamingRequestId)
+
+  // 拖拽左侧边栏调宽
+  const startWidthResize = (e: React.PointerEvent) => {
+    e.preventDefault()
+    const startX = e.clientX
+    const startW = sidebarWidth
+    let latestW = startW
+
+    const onMove = (ev: PointerEvent) => {
+      const maxW = Math.min(760, Math.round(window.innerWidth * 0.62))
+      latestW = Math.max(340, Math.min(maxW, startW + (startX - ev.clientX)))
+      setSidebarWidth(latestW)
+    }
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      if (latestW !== settings.canvas.mentorWidth) {
+        void updateSettings({
+          ...settings,
+          canvas: { ...settings.canvas, mentorWidth: latestW }
+        })
+      }
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
+
+  // 拖拽输入区顶部调高
+  const startInputResize = (e: React.PointerEvent) => {
+    e.preventDefault()
+    const startY = e.clientY
+    const startH = inputHeight
+    const onMove = (ev: PointerEvent) => {
+      const nextH = Math.max(88, Math.min(300, startH + (startY - ev.clientY)))
+      setInputHeight(nextH)
+    }
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
+
+  const handleSend = async (mode: MentorActionMode = 'chat', presetText?: string) => {
+    const raw = (presetText ?? input).trim()
+    const text = raw || (pendingAttachments.length > 0 ? '请结合附图清晰讲解并指出关键思路或易错点。' : '')
+    if (!text) return
+    if (!presetText) setInput('')
+    await sendMentor(mode, text)
+  }
+
+  const handleQuickCaptureAsk = async () => {
+    const dataUrl = await window.cwk.triggerCapture()
+    if (!dataUrl) return
+    await addProblemImage(dataUrl)
+    await sendMentor('explain', '这是我刚截下的题目/网课画面，请帮我理清核心考点并分步讲解。')
+  }
+
+  const toggleEngineQuick = async () => {
+    const nextEngine = settings.activeEngine === 'api' ? 'acp' : 'api'
+    await updateSettings({ ...settings, activeEngine: nextEngine })
+  }
+
+  const renderToolBadges = (badges?: ToolEventBadge[]) => {
+    if (!badges || badges.length === 0) return null
+    return (
+      <div className="flex flex-col gap-1 my-1.5">
+        {badges.map((b) => (
+          <div
+            key={b.id}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border"
+            style={{
+              backgroundColor: 'var(--bg-canvas)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-secondary)'
+            }}
+          >
+            {b.status === 'running' ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-500 shrink-0" />
+            ) : b.status === 'error' ? (
+              <AlertCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+            )}
+            <span className="truncate flex-1">{b.summary}</span>
+            {b.recordId && (
+              <button
+                onClick={() => void openRecord(b.recordId!)}
+                className="text-sky-600 dark:text-sky-400 hover:underline shrink-0"
+              >
+                查看
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
+    )
+  }
+
+  return (
+    <aside
+      className="relative h-full border-l flex flex-col shrink-0"
+      style={{
+        width: `${sidebarWidth}px`,
+        backgroundColor: 'var(--bg-panel)',
+        borderColor: 'var(--border-subtle)',
+        color: 'var(--text-primary)'
+      }}
+    >
+      {/* 左侧拖拽调宽手柄 */}
+      <div
+        onPointerDown={startWidthResize}
+        className="absolute left-0 top-0 bottom-0 w-1.5 -translate-x-1/2 cursor-col-resize z-20 hover:bg-sky-500/40 transition-colors"
+        title="左右拖动调整 AI 导师面板宽度"
+      />
+
+      {/* 极简导师头部 */}
+      <div
+        className="flex items-center justify-between px-4 py-2.5 border-b text-xs"
+        style={{ borderColor: 'var(--border-subtle)' }}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              settings.activeEngine === 'acp'
+                ? acpStatus.connected
+                  ? 'bg-emerald-500'
+                  : 'bg-amber-400'
+                : settings.api.apiKey
+                  ? 'bg-emerald-500'
+                  : 'bg-slate-400'
+            }`}
+          />
+          <button
+            onClick={() => void toggleEngineQuick()}
+            className="font-semibold truncate hover:opacity-80 text-sm"
+            title="点击快速切换 API / ACP 引擎"
+          >
+            {settings.activeEngine === 'acp'
+              ? `ACP · ${acpStatus.agentName || acpStatus.profileName || '未连接'}`
+              : `API · ${settings.api.model || '未配置'}`}
+          </button>
+          {settings.activeEngine === 'api' && settings.api.proxy.enabled && (
+            <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300 text-[11px]">
+              代理
+            </span>
+          )}
+          {settings.embedding.enabled && (
+            <span
+              className="px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-600 dark:text-violet-300 text-[11px] flex items-center gap-0.5"
+              title="向量记忆库已启用"
+            >
+              <Database className="w-3 h-3" /> 记忆
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* 三大高频学习快捷动作 */}
+      <div
+        className="grid grid-cols-3 gap-2 px-3.5 py-2.5 border-b text-xs"
+        style={{ borderColor: 'var(--border-subtle)' }}
+      >
+        <button
+          disabled={isStreaming}
+          onClick={() =>
+            void handleSend(
+              'check_careless',
+              '请仔细核对我的手写推导过程，帮我抓出最先出现的符号、计算或逻辑马虎错误，先不要直接剧透最终答案。'
+            )
+          }
+          className="flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl bg-amber-500/12 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 font-medium transition disabled:opacity-45"
+          title="自动把题干 + 你的手写草稿发给导师抓马虎"
+        >
+          <SearchCheck className="w-3.5 h-3.5" />
+          <span>帮查马虎</span>
+        </button>
+        <button
+          disabled={isStreaming}
+          onClick={() =>
+            void handleSend('hint', '我写到这里卡住了，请结合我的草稿只给下一步启发提示。')
+          }
+          className="flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl bg-sky-500/12 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 font-medium transition disabled:opacity-45"
+          title="结合当前草稿只给一步思路提示"
+        >
+          <Lightbulb className="w-3.5 h-3.5" />
+          <span>给点提示</span>
+        </button>
+        <button
+          disabled={isStreaming}
+          onClick={() => void handleQuickCaptureAsk()}
+          className="flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl bg-violet-500/12 text-violet-700 dark:text-violet-300 hover:bg-violet-500/20 font-medium transition disabled:opacity-45"
+          title="框选网课/题目截图并立即讲解 (Alt+S)"
+        >
+          <Camera className="w-3.5 h-3.5" />
+          <span>截屏即问</span>
+        </button>
+      </div>
+
+      {/* 对话历史流 */}
+      <div ref={listRef} className="flex-1 overflow-y-auto px-4 py-3.5 space-y-3.5 select-text">
+        {activeRecord.messages.length === 0 && !isStreaming && (
+          <div className="h-full flex flex-col items-center justify-center text-center px-6 opacity-60">
+            <Sparkles className="w-8 h-8 mb-3 opacity-65" />
+            <p className="text-sm font-medium mb-1.5">数位板演算 · AI 随时伴学</p>
+            <p className="text-xs leading-relaxed">
+              用数位板写完几步点「帮查马虎」，或按 <kbd className="px-1.5 py-0.5 rounded bg-slate-500/15">Alt+S</kbd>{' '}
+              截屏问网课难题。
+              <br />
+              按 <kbd className="px-1.5 py-0.5 rounded bg-slate-500/15">Ctrl+K</kbd> 随时呼出隐藏理科工具与记忆库。
+            </p>
+          </div>
+        )}
+
+        {activeRecord.messages.map((msg) => {
+          const isUser = msg.role === 'user'
+          const showThink = expandedThinking[msg.id]
+          return (
+            <div key={msg.id} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
+              <div
+                className={`max-w-[94%] rounded-2xl px-3.5 py-2.5 border ${
+                  isUser ? 'bg-sky-500/12 border-sky-500/20' : ''
+                }`}
+                style={
+                  !isUser
+                    ? {
+                        backgroundColor: 'var(--bg-elevated)',
+                        borderColor: 'var(--border-subtle)'
+                      }
+                    : undefined
+                }
+              >
+                {msg.thinking && (
+                  <div className="mb-1.5">
+                    <button
+                      onClick={() =>
+                        setExpandedThinking((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
+                      }
+                      className="flex items-center gap-1 text-xs opacity-60 hover:opacity-100"
+                    >
+                      {showThink ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                      <span>思考过程</span>
+                    </button>
+                    {showThink && (
+                      <div className="mt-1 pl-2.5 border-l-2 border-slate-400/30 text-xs opacity-70 whitespace-pre-wrap">
+                        {msg.thinking}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {renderToolBadges(msg.toolEvents)}
+
+                {isUser ? (
+                  <div
+                    className="whitespace-pre-wrap leading-relaxed"
+                    style={{ fontSize: 'var(--ui-font-size, 14px)' }}
+                  >
+                    {msg.content}
+                  </div>
+                ) : (
+                  <MarkdownMath content={msg.content} />
+                )}
+
+                {!isUser && (
+                  <div
+                    className="mt-2 pt-1.5 border-t flex items-center justify-end gap-2 opacity-60 hover:opacity-100 transition"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    <button
+                      onClick={() => pinCardToCanvas('导师要点', msg.content.slice(0, 600))}
+                      className="flex items-center gap-1 text-xs hover:text-sky-600 dark:hover:text-sky-300"
+                      title="把这条公式/结论钉到画布上对照演算"
+                    >
+                      <Pin className="w-3.5 h-3.5" />
+                      <span>钉到画布</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )
+        })}
+
+        {/* 流式输出中的气泡 */}
+        {isStreaming && (
+          <div className="flex flex-col items-start">
+            <div
+              className="max-w-[94%] rounded-2xl px-3.5 py-2.5 border"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-subtle)'
+              }}
+            >
+              {streamingThinking && (
+                <div className="mb-1.5 pl-2.5 border-l-2 border-sky-400/40 text-xs opacity-65 whitespace-pre-wrap max-h-32 overflow-y-auto">
+                  {streamingThinking}
+                </div>
+              )}
+              {renderToolBadges(streamingTools)}
+              {streamingText ? (
+                <MarkdownMath content={streamingText} />
+              ) : (
+                <div className="flex items-center gap-2 opacity-65 py-0.5 text-sm">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>导师思考中...</span>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 宽敞舒适的右下角输入区（顶部边线可上下拖动拉高） */}
+      <div className="relative border-t px-3.5 pt-2.5 pb-3" style={{ borderColor: 'var(--border-subtle)' }}>
+        <div
+          onPointerDown={startInputResize}
+          className="absolute top-0 left-0 right-0 h-1.5 -translate-y-1/2 cursor-row-resize hover:bg-sky-500/35 transition-colors"
+          title="上下拖动调整输入框高度"
+        />
+
+        {pendingDraftImage && (
+          <div
+            className="mb-2 flex items-center gap-2 px-2.5 py-1.5 rounded-xl border text-xs"
+            style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+          >
+            <img src={pendingDraftImage.dataUrl} alt="" className="w-10 h-8 object-cover rounded" />
+            <span className="truncate flex-1 opacity-80">{pendingDraftImage.label}</span>
+            <button onClick={() => setPendingDraftImage(null)} className="opacity-60 hover:opacity-100">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {pendingAttachments.length > 0 && (
+          <div className="mb-2 flex items-center gap-2 overflow-x-auto pb-1">
+            {pendingAttachments.map((att, idx) => (
+              <div
+                key={idx}
+                className="relative shrink-0 rounded-lg border overflow-hidden group"
+                style={{ borderColor: 'var(--border-subtle)' }}
+                title={att.label}
+              >
+                <img src={att.dataUrl} alt={att.label} className="w-14 h-10 object-cover block" />
+                <button
+                  onClick={() => removePendingAttachment(idx)}
+                  className="absolute top-0.5 right-0.5 p-0.5 rounded-full bg-black/65 text-white opacity-80 hover:opacity-100"
+                  title="移除附件"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div
+          className="flex flex-col rounded-2xl border overflow-hidden focus-within:border-sky-500/60 transition-colors"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-subtle)'
+          }}
+        >
+          <textarea
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault()
+                if (!isStreaming) void handleSend('chat')
+              }
+            }}
+            style={{
+              height: `${inputHeight}px`,
+              fontSize: 'var(--ui-font-size, 14px)'
+            }}
+            placeholder="在这里输入问题、让 AI 翻查历史错题或整理修改笔记…"
+            className="w-full resize-none bg-transparent px-3.5 pt-3 pb-1.5 outline-none leading-relaxed"
+          />
+
+          <div className="flex items-center justify-between gap-2 px-3 py-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveModal('gallery')}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium hover:bg-sky-500/10 hover:border-sky-500/40 transition"
+                style={{ borderColor: 'var(--border-subtle)' }}
+                title="打开当前科目的全屏批注图库（按日期分类，不同科目独立隔离）"
+              >
+                <Images className="w-3.5 h-3.5 text-sky-500" />
+                <span>图库</span>
+                {galleryItems.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-sky-500/15 text-sky-600 dark:text-sky-300 text-[10px] font-semibold">
+                    {galleryItems.length}
+                  </span>
+                )}
+              </button>
+              <span className="text-[11px] opacity-40 select-none hidden sm:inline">Enter 发送</span>
+            </div>
+            {isStreaming ? (
+              <button
+                onClick={() => void stopMentor()}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/15 text-rose-600 dark:text-rose-300 hover:bg-rose-500/25 text-xs font-medium"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+                <span>停止</span>
+              </button>
+            ) : (
+              <button
+                onClick={() => void handleSend('chat')}
+                disabled={!input.trim() && pendingAttachments.length === 0}
+                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 disabled:opacity-35 hover:opacity-90 text-xs font-medium transition"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>发送</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </aside>
+  )
+}
