@@ -87,6 +87,7 @@ interface AppState {
   createNewRecord(subject?: SubjectId, title?: string): Promise<void>
   deleteRecord(id: string): Promise<void>
   mutateActiveRecord(updater: (rec: StudyRecord) => StudyRecord, immediate?: boolean): void
+  flushPendingSave(): Promise<void>
 
   // 画布工具操作
   setTool(tool: CanvasTool): void
@@ -130,6 +131,36 @@ interface AppState {
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
+let dirtyRecordId: string | null = null
+const MAX_ASSET_CACHE = 50
+
+function putAssetCacheLru(cache: Record<string, string>, key: string, value: string): Record<string, string> {
+  const next: Record<string, string> = {}
+  const keys = Object.keys(cache).filter((k) => k !== key)
+  const overflow = Math.max(0, keys.length - (MAX_ASSET_CACHE - 1))
+  for (let i = overflow; i < keys.length; i++) {
+    next[keys[i]] = cache[keys[i]]
+  }
+  next[key] = value
+  return next
+}
+
+function buildCanvasPatch(rec: StudyRecord) {
+  return {
+    title: rec.title,
+    subject: rec.subject,
+    problemText: rec.problemText,
+    problemImages: rec.problemImages,
+    strokes: rec.strokes,
+    stamps: rec.stamps,
+    pinnedCards: rec.pinnedCards,
+    canvasImages: rec.canvasImages,
+    activeDraftVersion: rec.activeDraftVersion,
+    draftVersionCount: rec.draftVersionCount,
+    mastery: rec.mastery,
+    review: rec.review
+  }
+}
 
 export const useAppStore = create<AppState>((set, get) => ({
   ready: false,
@@ -284,20 +315,39 @@ export const useAppStore = create<AppState>((set, get) => ({
     const cur = get().activeRecord
     if (!cur) return
     const next = { ...updater(cur), updatedAt: Date.now() }
+    const metaChanged =
+      next.title !== cur.title || next.subject !== cur.subject || next.mastery !== cur.mastery
+    dirtyRecordId = next.id
     set({ activeRecord: next })
 
     if (saveTimer) clearTimeout(saveTimer)
     const doSave = async () => {
+      saveTimer = null
       const latest = get().activeRecord
       if (!latest || latest.id !== next.id) return
-      await window.cwk.saveRecord(latest)
-      const records = await window.cwk.listRecords()
-      set({ records })
+      dirtyRecordId = null
+      await window.cwk.saveCanvasState(latest.id, buildCanvasPatch(latest))
+      if (metaChanged) {
+        const records = await window.cwk.listRecords()
+        set({ records })
+      }
     }
     if (immediate) {
       void doSave()
     } else {
       saveTimer = setTimeout(() => void doSave(), 450)
+    }
+  },
+
+  flushPendingSave: async () => {
+    if (saveTimer) {
+      clearTimeout(saveTimer)
+      saveTimer = null
+    }
+    const latest = get().activeRecord
+    if (latest && dirtyRecordId === latest.id) {
+      dirtyRecordId = null
+      await window.cwk.saveCanvasState(latest.id, buildCanvasPatch(latest))
     }
   },
 
@@ -474,7 +524,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   addProblemImage: async (dataUrl, caption) => {
     const assetName = await window.cwk.saveAsset(dataUrl, 'prob')
-    set((s) => ({ assetCache: { ...s.assetCache, [assetName]: dataUrl } }))
+    set((s) => ({ assetCache: putAssetCacheLru(s.assetCache, assetName, dataUrl) }))
     get().mutateActiveRecord(
       (r) => ({
         ...r,
@@ -505,7 +555,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   addCanvasImage: async (dataUrl, caption) => {
     const assetName = await window.cwk.saveAsset(dataUrl, 'plot')
-    set((s) => ({ assetCache: { ...s.assetCache, [assetName]: dataUrl } }))
+    set((s) => ({ assetCache: putAssetCacheLru(s.assetCache, assetName, dataUrl) }))
     get().mutateActiveRecord(
       (r) => ({
         ...r,
@@ -571,7 +621,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (cached) return cached
     const dataUrl = await window.cwk.readAsset(assetName)
     if (dataUrl) {
-      set((s) => ({ assetCache: { ...s.assetCache, [assetName]: dataUrl } }))
+      set((s) => ({ assetCache: putAssetCacheLru(s.assetCache, assetName, dataUrl) }))
     }
     return dataUrl
   },
@@ -609,8 +659,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       return
     }
 
-    // 确保当前画布改动已落盘
-    await window.cwk.saveRecord(rec)
+    // 确保当前画布改动已正交落盘（绝不覆盖已有消息）
+    await get().flushPendingSave()
+    await window.cwk.saveCanvasState(rec.id, buildCanvasPatch(rec))
 
     const imagesToSend: Array<{ dataUrl: string; label: string }> = []
 

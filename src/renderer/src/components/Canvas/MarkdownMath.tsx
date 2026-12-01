@@ -22,7 +22,23 @@ export const MarkdownMath: React.FC<MarkdownMathProps> = React.memo(({ content, 
   const normalized = React.useMemo(() => normalizeMathDelimiters(content), [content])
   return (
     <div className={`mentor-prose ${className}`}>
-      <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeKatex]}
+        components={{
+          a: ({ href, children, ...props }) => (
+            <a
+              href={href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-sky-600 dark:text-sky-400 underline underline-offset-2 hover:opacity-80"
+              {...props}
+            >
+              {children}
+            </a>
+          )
+        }}
+      >
         {normalized}
       </ReactMarkdown>
     </div>

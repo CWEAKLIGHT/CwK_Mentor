@@ -1,6 +1,8 @@
 import { BrowserWindow, desktopCapturer, ipcMain, screen } from 'electron'
+import path from 'path'
 import type { GalleryItem, SubjectId } from '../shared/types'
 import type { VaultStore } from './vault/vaultStore'
+import { logger } from './logger'
 
 interface OverlaySaveRequest {
   inkDataUrl: string
@@ -10,11 +12,10 @@ interface OverlaySaveRequest {
 }
 
 /**
- * 悬浮球 + 全屏透明压感绘画模式管理器
- * 严格交互约定：
- * - 全局快捷键（默认 Alt+M）或中键悬浮球：切换主窗口 / 悬浮球
+ * 悬浮球 + 全屏透明压感绘画模式管理器（安全隔离 + 零竞态 Promise 保存）
+ * - 全局快捷键或中键悬浮球：切换主窗口 / 悬浮球
  * - 左键悬浮球：打开全屏透明画布（拖拽则移动球位置）
- * - 右键悬浮球：退出全屏透明画布，若有笔迹则自动合成保存至当前科目图库；若无笔迹则不存空图
+ * - 右键悬浮球：退出全屏透明画布，若有笔迹则 await 真正保存完成后关闭；无笔迹不存空图
  */
 export class FloatingOverlayManager {
   private vault: VaultStore
@@ -26,6 +27,8 @@ export class FloatingOverlayManager {
   private canvasWin: BrowserWindow | null = null
   private isFloatingMode = false
   private isSaving = false
+  private saveSafetyTimer: ReturnType<typeof setTimeout> | null = null
+  private pendingExitResolve: (() => void) | null = null
 
   constructor(vault: VaultStore, getMainWindow: () => BrowserWindow | null) {
     this.vault = vault
@@ -41,6 +44,22 @@ export class FloatingOverlayManager {
         subjectId,
         subjectName
       })
+    }
+  }
+
+  private clearSaveLock(): void {
+    this.isSaving = false
+    if (this.saveSafetyTimer) {
+      clearTimeout(this.saveSafetyTimer)
+      this.saveSafetyTimer = null
+    }
+  }
+
+  private settlePendingExit(): void {
+    if (this.pendingExitResolve) {
+      const fn = this.pendingExitResolve
+      this.pendingExitResolve = null
+      fn()
     }
   }
 
@@ -60,7 +79,6 @@ export class FloatingOverlayManager {
     })
 
     ipcMain.on('cwk:ball-right-click', () => {
-      // 仅在全屏绘画模式打开时，右键关闭画布并按规则自动保存
       if (this.canvasWin && !this.canvasWin.isDestroyed()) {
         this.canvasWin.webContents.send('cwk:overlay-request-exit-save')
       }
@@ -70,34 +88,53 @@ export class FloatingOverlayManager {
       void this.handleSaveComposite(req)
     })
 
-    ipcMain.on('cwk:overlay-composite-done', (_ev, payload: { mergedDataUrl: string; closeAfter: boolean }) => {
-      try {
-        const item: GalleryItem = this.vault.addGalleryItem(
-          this.currentSubjectId,
-          payload.mergedDataUrl
-        )
-        const mainWin = this.getMainWindow()
-        if (mainWin && !mainWin.isDestroyed()) {
-          mainWin.webContents.send('cwk:gallery-updated', item)
-        }
-        if (this.canvasWin && !this.canvasWin.isDestroyed() && !payload.closeAfter) {
-          this.canvasWin.webContents.send('cwk:overlay-saved-toast', `已保存至「${this.currentSubjectName}」图库`)
-        }
-      } finally {
-        this.isSaving = false
-        if (payload.closeAfter) {
-          this.closeTransparentCanvas()
-        } else {
-          if (this.canvasWin && !this.canvasWin.isDestroyed()) {
-            this.canvasWin.setOpacity(1)
+    ipcMain.on(
+      'cwk:overlay-composite-done',
+      (_ev, payload: { mergedDataUrl: string | null; closeAfter: boolean; error?: string }) => {
+        try {
+          if (payload.mergedDataUrl) {
+            const item: GalleryItem = this.vault.addGalleryItem(
+              this.currentSubjectId,
+              payload.mergedDataUrl
+            )
+            const mainWin = this.getMainWindow()
+            if (mainWin && !mainWin.isDestroyed()) {
+              mainWin.webContents.send('cwk:gallery-updated', item)
+            }
+            if (this.canvasWin && !this.canvasWin.isDestroyed() && !payload.closeAfter) {
+              this.canvasWin.webContents.send(
+                'cwk:overlay-saved-toast',
+                `已保存至「${this.currentSubjectName}」图库`
+              )
+            }
+          } else {
+            logger.error('overlayManager', '合成图片失败', payload.error || 'empty dataUrl')
+            if (this.canvasWin && !this.canvasWin.isDestroyed() && !payload.closeAfter) {
+              this.canvasWin.webContents.send('cwk:overlay-saved-toast', '保存失败：图像合成异常，请重试')
+            }
           }
-          if (this.ballWin && !this.ballWin.isDestroyed()) {
-            this.ballWin.setOpacity(1)
-            this.ballWin.setAlwaysOnTop(true, 'screen-saver')
+        } catch (err) {
+          logger.error('overlayManager', '写入图库失败', err)
+          if (this.canvasWin && !this.canvasWin.isDestroyed() && !payload.closeAfter) {
+            this.canvasWin.webContents.send('cwk:overlay-saved-toast', '保存失败：写入磁盘出错')
+          }
+        } finally {
+          this.clearSaveLock()
+          if (payload.closeAfter) {
+            this.closeTransparentCanvas()
+            this.settlePendingExit()
+          } else {
+            if (this.canvasWin && !this.canvasWin.isDestroyed()) {
+              this.canvasWin.setOpacity(1)
+            }
+            if (this.ballWin && !this.ballWin.isDestroyed()) {
+              this.ballWin.setOpacity(1)
+              this.ballWin.setAlwaysOnTop(true, 'screen-saver')
+            }
           }
         }
       }
-    })
+    )
   }
 
   toggleFloatingMode(): void {
@@ -117,13 +154,34 @@ export class FloatingOverlayManager {
     this.ensureBallWindow()
   }
 
+  /**
+   * 退出悬浮球模式：若全屏画布正在打开，真正等待保存 Promise 完成（3.5 秒超时兜底），不再硬编码 320ms
+   */
   async exitFloatingMode(): Promise<void> {
-    // 若全屏画布正在打开，先关闭（若有笔迹也会触发自动保存）
     if (this.canvasWin && !this.canvasWin.isDestroyed()) {
-      this.canvasWin.webContents.send('cwk:overlay-request-exit-save')
-      await new Promise((r) => setTimeout(r, 320))
+      await new Promise<void>((resolve) => {
+        const timeout = setTimeout(() => {
+          logger.warn('overlayManager', '退出保存等待超时，强制收尾关闭画布')
+          this.pendingExitResolve = null
+          this.clearSaveLock()
+          resolve()
+        }, 3500)
+
+        this.pendingExitResolve = () => {
+          clearTimeout(timeout)
+          resolve()
+        }
+        try {
+          this.canvasWin?.webContents.send('cwk:overlay-request-exit-save')
+        } catch {
+          clearTimeout(timeout)
+          this.pendingExitResolve = null
+          resolve()
+        }
+      })
       this.closeTransparentCanvas()
     }
+
     this.isFloatingMode = false
     if (this.ballWin && !this.ballWin.isDestroyed()) {
       this.ballWin.close()
@@ -139,6 +197,8 @@ export class FloatingOverlayManager {
   }
 
   destroyAll(): void {
+    this.clearSaveLock()
+    this.settlePendingExit()
     this.closeTransparentCanvas()
     if (this.ballWin && !this.ballWin.isDestroyed()) {
       this.ballWin.close()
@@ -174,8 +234,10 @@ export class FloatingOverlayManager {
       hasShadow: false,
       focusable: false,
       webPreferences: {
-        nodeIntegration: true,
-        contextIsolation: false
+        preload: path.join(__dirname, '../preload/overlay.js'),
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: false
       }
     })
 
@@ -220,23 +282,23 @@ export class FloatingOverlayManager {
     </svg>
   </div>
   <script>
-    const { ipcRenderer } = require('electron');
+    const bridge = window.cwkOverlay;
     const ball = document.getElementById('ball');
     let down = false, moved = false, lastX = 0, lastY = 0;
 
-    ipcRenderer.on('cwk:ball-state', (_e, drawing) => {
+    bridge.onBallState((drawing) => {
       ball.classList.toggle('drawing', Boolean(drawing));
     });
 
     ball.addEventListener('mousedown', (e) => {
       if (e.button === 1) {
         e.preventDefault();
-        ipcRenderer.send('cwk:ball-middle-click');
+        bridge.ballMiddleClick();
         return;
       }
       if (e.button === 2) {
         e.preventDefault();
-        ipcRenderer.send('cwk:ball-right-click');
+        bridge.ballRightClick();
         return;
       }
       if (e.button === 0) {
@@ -253,7 +315,7 @@ export class FloatingOverlayManager {
       const dy = e.screenY - lastY;
       if (Math.abs(dx) > 2 || Math.abs(dy) > 2) moved = true;
       if (moved) {
-        ipcRenderer.send('cwk:ball-move', dx, dy);
+        bridge.ballMove(dx, dy);
         lastX = e.screenX;
         lastY = e.screenY;
       }
@@ -263,7 +325,7 @@ export class FloatingOverlayManager {
       if (!down) return;
       down = false;
       if (!moved && e.button === 0) {
-        ipcRenderer.send('cwk:ball-left-click');
+        bridge.ballLeftClick();
       }
     });
 
@@ -309,15 +371,18 @@ export class FloatingOverlayManager {
       enableLargerThanScreen: true,
       hasShadow: false,
       webPreferences: {
-        nodeIntegration: true,
-        contextIsolation: false
+        preload: path.join(__dirname, '../preload/overlay.js'),
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: false
       }
     })
 
-    // 画布层级低于悬浮球，保证悬浮球永远浮在最上方可右键收工
     win.setAlwaysOnTop(true, 'floating')
     win.on('closed', () => {
       if (this.canvasWin === win) this.canvasWin = null
+      this.clearSaveLock()
+      this.settlePendingExit()
       if (this.ballWin && !this.ballWin.isDestroyed()) {
         this.ballWin.webContents.send('cwk:ball-state', false)
       }
@@ -343,18 +408,9 @@ export class FloatingOverlayManager {
     overflow: hidden; background: transparent;
     font-family: "Segoe UI Variable", "PingFang SC", "Microsoft YaHei UI", sans-serif;
   }
-  #tint {
-    position: fixed; inset: 0; pointer-events: none;
-    background: rgba(255, 255, 255, 0);
-  }
-  canvas {
-    position: fixed; inset: 0; width: 100vw; height: 100vh;
-    touch-action: none; cursor: none !important;
-  }
-  #cursor-dot {
-    position: fixed; top: 0; left: 0; pointer-events: none; z-index: 50;
-    will-change: transform; opacity: 0; transition: opacity 60ms ease;
-  }
+  #tint { position: fixed; inset: 0; pointer-events: none; background: rgba(255, 255, 255, 0); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; touch-action: none; cursor: none !important; }
+  #cursor-dot { position: fixed; top: 0; left: 0; pointer-events: none; z-index: 50; will-change: transform; opacity: 0; transition: opacity 60ms ease; }
   #bar {
     position: fixed; top: 18px; left: 50%; transform: translateX(-50%);
     z-index: 40; display: flex; align-items: center; gap: 6px;
@@ -364,9 +420,7 @@ export class FloatingOverlayManager {
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32);
     backdrop-filter: blur(10px); font-size: 12px;
   }
-  .drag-grip {
-    cursor: move; opacity: 0.55; padding: 2px 4px; font-weight: 700; letter-spacing: 1px;
-  }
+  .drag-grip { cursor: move; opacity: 0.55; padding: 2px 4px; font-weight: 700; letter-spacing: 1px; }
   .btn {
     border: none; background: transparent; color: #e2e8f0;
     padding: 5px 8px; border-radius: 10px; cursor: pointer;
@@ -375,14 +429,9 @@ export class FloatingOverlayManager {
   }
   .btn:hover { background: rgba(255,255,255,0.12); }
   .btn.active { background: rgba(56, 189, 248, 0.28); color: #7dd3fc; font-weight: 600; }
-  .btn.save {
-    background: #0284c7; color: #fff; font-weight: 600; padding: 5px 12px;
-  }
+  .btn.save { background: #0284c7; color: #fff; font-weight: 600; padding: 5px 12px; }
   .btn.save:hover { background: #0ea5e9; }
-  .swatch {
-    width: 16px; height: 16px; border-radius: 999px; border: 2px solid transparent;
-    cursor: pointer; transition: transform 100ms ease;
-  }
+  .swatch { width: 16px; height: 16px; border-radius: 999px; border: 2px solid transparent; cursor: pointer; transition: transform 100ms ease; }
   .swatch.active { border-color: #fff; transform: scale(1.14); }
   .sep { width: 1px; height: 18px; background: rgba(255,255,255,0.16); margin: 0 2px; }
   .opacity-wrap { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: #cbd5e1; }
@@ -429,7 +478,7 @@ export class FloatingOverlayManager {
   <div id="toast"></div>
 
   <script>
-    const { ipcRenderer } = require('electron');
+    const bridge = window.cwkOverlay;
     const cfg = ${initCfg};
     const canvas = document.getElementById('c');
     const ctx = canvas.getContext('2d');
@@ -439,31 +488,33 @@ export class FloatingOverlayManager {
     const saveBtn = document.getElementById('btn-save');
     const dpr = window.devicePixelRatio || 1;
 
-    function updateSaveLabel(name) {
-      saveBtn.textContent = '存至「' + name + '」';
-    }
+    function updateSaveLabel(name) { saveBtn.textContent = '存至「' + name + '」'; }
     updateSaveLabel(cfg.subjectName);
 
     let W = window.innerWidth, H = window.innerHeight;
     canvas.width = Math.round(W * dpr);
     canvas.height = Math.round(H * dpr);
 
+    // 离屏双缓冲：已完成笔迹缓存到 staticCanvas，书写时只增量画当前笔
+    const staticCanvas = document.createElement('canvas');
+    staticCanvas.width = canvas.width;
+    staticCanvas.height = canvas.height;
+    const staticCtx = staticCanvas.getContext('2d');
+
     let strokes = [];
     let activeStroke = null;
     let penColor = '#ef4444';
     let penWidth = 3;
-    let mode = 'pen'; // 'pen' | 'eraser'
-    let tintTone = 'white'; // 'white' | 'dark'
+    let mode = 'pen';
+    let tintTone = 'white';
     let tintOpacity = 0;
+    let rafPending = false;
 
     function getTintRgba() {
       const a = Number((tintOpacity / 100).toFixed(2));
       return tintTone === 'white' ? 'rgba(255,255,255,' + a + ')' : 'rgba(15,23,42,' + a + ')';
     }
-
-    function applyTint() {
-      tintEl.style.background = getTintRgba();
-    }
+    function applyTint() { tintEl.style.background = getTintRgba(); }
 
     function renderCursorStyle() {
       const sz = Math.max(4, Math.min(24, cfg.cursorSize || 8));
@@ -527,19 +578,40 @@ export class FloatingOverlayManager {
       c.restore();
     }
 
-    function redraw() {
+    function rebuildStatic() {
+      staticCtx.save();
+      staticCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      staticCtx.clearRect(0, 0, W, H);
+      for (const s of strokes) drawStroke(staticCtx, s);
+      staticCtx.restore();
+      presentFrame();
+    }
+
+    function presentFrame() {
+      rafPending = false;
       ctx.save();
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, W, H);
-      for (const s of strokes) drawStroke(ctx, s);
-      if (activeStroke) drawStroke(ctx, activeStroke);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(staticCanvas, 0, 0);
+      if (activeStroke) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        drawStroke(ctx, activeStroke);
+      }
       ctx.restore();
+    }
+
+    function scheduleFrame() {
+      if (!rafPending) {
+        rafPending = true;
+        requestAnimationFrame(presentFrame);
+      }
     }
 
     function eraseNear(x, y) {
       const rSq = 18 * 18;
+      const before = strokes.length;
       strokes = strokes.filter((s) => !s.points.some((p) => (p.x - x) ** 2 + (p.y - y) ** 2 <= rSq));
-      redraw();
+      if (strokes.length !== before) rebuildStatic();
     }
 
     let pointerDown = false;
@@ -566,7 +638,7 @@ export class FloatingOverlayManager {
         straight: e.shiftKey,
         points: [{ x: e.clientX, y: e.clientY, p }]
       };
-      redraw();
+      scheduleFrame();
     });
 
     canvas.addEventListener('pointermove', (e) => {
@@ -578,34 +650,40 @@ export class FloatingOverlayManager {
         eraseNear(e.clientX, e.clientY);
         return;
       }
-      const pts = activeStroke.points;
-      const last = pts[pts.length - 1];
-      const p = e.pointerType === 'pen' ? Math.max(0.08, e.pressure || 0.5) : 0.5;
+      const events = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
       const smooth = cfg.smoothing || 0.45;
-      const nx = last.x + (e.clientX - last.x) * (1 - smooth * 0.55);
-      const ny = last.y + (e.clientY - last.y) * (1 - smooth * 0.55);
-      if (Math.hypot(nx - last.x, ny - last.y) < 0.7) return;
-      if (activeStroke.straight) {
-        activeStroke.points = [pts[0], { x: e.clientX, y: e.clientY, p }];
-      } else {
-        pts.push({ x: nx, y: ny, p });
+      for (const ev of events) {
+        const pts = activeStroke.points;
+        const last = pts[pts.length - 1];
+        const p = ev.pointerType === 'pen' ? Math.max(0.08, ev.pressure || 0.5) : 0.5;
+        const nx = last.x + (ev.clientX - last.x) * (1 - smooth * 0.55);
+        const ny = last.y + (ev.clientY - last.y) * (1 - smooth * 0.55);
+        if (Math.hypot(nx - last.x, ny - last.y) < 1.2) continue;
+        if (activeStroke.straight) {
+          activeStroke.points = [pts[0], { x: ev.clientX, y: ev.clientY, p }];
+        } else {
+          pts.push({ x: nx, y: ny, p });
+        }
       }
-      redraw();
+      scheduleFrame();
     });
 
     function finishStroke() {
       pointerDown = false;
       if (activeStroke) {
         strokes.push(activeStroke);
+        staticCtx.save();
+        staticCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        drawStroke(staticCtx, activeStroke);
+        staticCtx.restore();
         activeStroke = null;
-        redraw();
+        presentFrame();
       }
     }
     canvas.addEventListener('pointerup', finishStroke);
     canvas.addEventListener('pointercancel', finishStroke);
     window.addEventListener('contextmenu', (e) => e.preventDefault());
 
-    // 控制条按钮
     document.querySelectorAll('.swatch').forEach((el) => {
       el.addEventListener('click', () => {
         document.querySelectorAll('.swatch').forEach((s) => s.classList.remove('active'));
@@ -622,17 +700,8 @@ export class FloatingOverlayManager {
       e.currentTarget.classList.toggle('active', mode === 'eraser');
       renderCursorStyle();
     });
-
-    document.getElementById('btn-undo').addEventListener('click', () => {
-      strokes.pop();
-      redraw();
-    });
-
-    document.getElementById('btn-clear').addEventListener('click', () => {
-      strokes = [];
-      redraw();
-    });
-
+    document.getElementById('btn-undo').addEventListener('click', () => { strokes.pop(); rebuildStatic(); });
+    document.getElementById('btn-clear').addEventListener('click', () => { strokes = []; rebuildStatic(); });
     document.getElementById('btn-tint-tone').addEventListener('click', (e) => {
       tintTone = tintTone === 'white' ? 'dark' : 'white';
       e.currentTarget.textContent = tintTone === 'white' ? '白底' : '暗底';
@@ -647,7 +716,6 @@ export class FloatingOverlayManager {
       applyTint();
     });
 
-    // 拖动顶部控制条
     const bar = document.getElementById('bar');
     const grip = document.getElementById('grip');
     let draggingBar = false, bx = 0, by = 0, barL = 0, barT = 0;
@@ -668,7 +736,7 @@ export class FloatingOverlayManager {
     window.addEventListener('mouseup', () => { draggingBar = false; });
 
     function submitSave(closeAfter) {
-      ipcRenderer.send('cwk:overlay-save-submit', {
+      bridge.submitOverlaySave({
         inkDataUrl: canvas.toDataURL('image/png'),
         bgTintRgba: getTintRgba(),
         hasStrokes: strokes.length > 0,
@@ -682,49 +750,53 @@ export class FloatingOverlayManager {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         strokes.pop();
-        redraw();
+        rebuildStatic();
       }
     });
 
-    ipcRenderer.on('cwk:overlay-subject', (_e, info) => {
-      updateSaveLabel(info.subjectName);
-    });
+    bridge.onOverlaySubject((info) => updateSaveLabel(info.subjectName));
+    bridge.onOverlayRequestExitSave(() => submitSave(true));
 
-    ipcRenderer.on('cwk:overlay-request-exit-save', () => {
-      submitSave(true);
-    });
-
-    // 主进程抓到干净底层屏幕后发回，在此 1:1 叠合底层画面 + 透明底色 + 手绘笔迹
-    ipcRenderer.on('cwk:overlay-composite', (_e, data) => {
+    bridge.onOverlayComposite((data) => {
       const bgImg = new Image();
       const inkImg = new Image();
       let loaded = 0;
+      let failed = false;
+      function fail(reason) {
+        if (failed) return;
+        failed = true;
+        bridge.sendCompositeDone({ mergedDataUrl: null, closeAfter: data.closeAfter, error: reason });
+      }
       function tryMerge() {
+        if (failed) return;
         loaded++;
         if (loaded < 2) return;
-        const out = document.createElement('canvas');
-        out.width = bgImg.naturalWidth || canvas.width;
-        out.height = bgImg.naturalHeight || canvas.height;
-        const octx = out.getContext('2d');
-        octx.drawImage(bgImg, 0, 0, out.width, out.height);
-        if (data.bgTintRgba) {
-          octx.fillStyle = data.bgTintRgba;
-          octx.fillRect(0, 0, out.width, out.height);
+        try {
+          const out = document.createElement('canvas');
+          out.width = bgImg.naturalWidth || canvas.width;
+          out.height = bgImg.naturalHeight || canvas.height;
+          const octx = out.getContext('2d');
+          octx.drawImage(bgImg, 0, 0, out.width, out.height);
+          if (data.bgTintRgba) {
+            octx.fillStyle = data.bgTintRgba;
+            octx.fillRect(0, 0, out.width, out.height);
+          }
+          octx.drawImage(inkImg, 0, 0, out.width, out.height);
+          bridge.sendCompositeDone({ mergedDataUrl: out.toDataURL('image/png'), closeAfter: data.closeAfter });
+        } catch (err) {
+          fail(err && err.message ? err.message : 'canvas_export_failed');
         }
-        octx.drawImage(inkImg, 0, 0, out.width, out.height);
-        ipcRenderer.send('cwk:overlay-composite-done', {
-          mergedDataUrl: out.toDataURL('image/png'),
-          closeAfter: data.closeAfter
-        });
       }
       bgImg.onload = tryMerge;
       inkImg.onload = tryMerge;
+      bgImg.onerror = () => fail('bg_image_decode_failed');
+      inkImg.onerror = () => fail('ink_image_decode_failed');
       bgImg.src = data.bgDataUrl;
       inkImg.src = data.inkDataUrl;
     });
 
     let tTimer = null;
-    ipcRenderer.on('cwk:overlay-saved-toast', (_e, msg) => {
+    bridge.onOverlayToast((msg) => {
       toastEl.textContent = msg;
       toastEl.style.opacity = '1';
       if (tTimer) clearTimeout(tTimer);
@@ -739,7 +811,6 @@ export class FloatingOverlayManager {
 
     if (this.ballWin && !this.ballWin.isDestroyed()) {
       this.ballWin.webContents.send('cwk:ball-state', true)
-      // 确保悬浮球保持在全屏画布上方
       setTimeout(() => {
         if (this.ballWin && !this.ballWin.isDestroyed()) {
           this.ballWin.setAlwaysOnTop(true, 'screen-saver')
@@ -760,18 +831,42 @@ export class FloatingOverlayManager {
   }
 
   private async handleSaveComposite(req: OverlaySaveRequest): Promise<void> {
-    // 严格遵守：若一笔未画就右键退出，则不存空图
+    // 若一笔未画就右键退出，则不存空图，立刻 resolve exit Promise
     if (req.closeAfter && !req.hasStrokes) {
       this.closeTransparentCanvas()
+      this.settlePendingExit()
       return
     }
-    if (this.isSaving) return
-    this.isSaving = true
+    if (this.isSaving) {
+      if (this.canvasWin && !this.canvasWin.isDestroyed() && !req.closeAfter) {
+        this.canvasWin.webContents.send('cwk:overlay-saved-toast', '正在保存中，请稍候…')
+      }
+      return
+    }
 
     if (!this.canvasWin || this.canvasWin.isDestroyed()) {
-      this.isSaving = false
+      this.settlePendingExit()
       return
     }
+
+    this.isSaving = true
+    // 4 秒安全看门狗：无论发生什么异常绝不永久锁死 isSaving
+    this.saveSafetyTimer = setTimeout(() => {
+      logger.error('overlayManager', '保存合成超时（4s），已强制释放 isSaving 锁')
+      this.clearSaveLock()
+      if (req.closeAfter) {
+        this.closeTransparentCanvas()
+        this.settlePendingExit()
+      } else {
+        if (this.canvasWin && !this.canvasWin.isDestroyed()) {
+          this.canvasWin.setOpacity(1)
+          this.canvasWin.webContents.send('cwk:overlay-saved-toast', '保存超时，请重试')
+        }
+        if (this.ballWin && !this.ballWin.isDestroyed()) {
+          this.ballWin.setOpacity(1)
+        }
+      }
+    }, 4000)
 
     const bounds = this.canvasWin.getBounds()
     const display = screen.getDisplayNearestPoint({ x: bounds.x + 20, y: bounds.y + 20 })
@@ -779,7 +874,6 @@ export class FloatingOverlayManager {
     const width = Math.round(display.bounds.width * scaleFactor)
     const height = Math.round(display.bounds.height * scaleFactor)
 
-    // 瞬间隐去透明画布与悬浮球，抓干净的底层屏幕背景
     this.canvasWin.setOpacity(0)
     if (this.ballWin && !this.ballWin.isDestroyed()) {
       this.ballWin.setOpacity(0)
@@ -793,13 +887,7 @@ export class FloatingOverlayManager {
       })
       const matched = sources.find((s) => s.display_id === String(display.id)) || sources[0]
       if (!matched) {
-        this.isSaving = false
-        if (req.closeAfter) this.closeTransparentCanvas()
-        else {
-          this.canvasWin?.setOpacity(1)
-          this.ballWin?.setOpacity(1)
-        }
-        return
+        throw new Error('desktopCapturer 未返回匹配显示器画面')
       }
       const bgDataUrl = matched.thumbnail.toDataURL()
       if (this.canvasWin && !this.canvasWin.isDestroyed()) {
@@ -810,14 +898,23 @@ export class FloatingOverlayManager {
           closeAfter: req.closeAfter
         })
       } else {
-        this.isSaving = false
+        this.clearSaveLock()
+        this.settlePendingExit()
       }
-    } catch {
-      this.isSaving = false
-      if (req.closeAfter) this.closeTransparentCanvas()
-      else {
-        this.canvasWin?.setOpacity(1)
-        this.ballWin?.setOpacity(1)
+    } catch (err) {
+      logger.error('overlayManager', '抓底层屏幕失败', err)
+      this.clearSaveLock()
+      if (req.closeAfter) {
+        this.closeTransparentCanvas()
+        this.settlePendingExit()
+      } else {
+        if (this.canvasWin && !this.canvasWin.isDestroyed()) {
+          this.canvasWin.setOpacity(1)
+          this.canvasWin.webContents.send('cwk:overlay-saved-toast', '抓取底层画面失败，请重试')
+        }
+        if (this.ballWin && !this.ballWin.isDestroyed()) {
+          this.ballWin.setOpacity(1)
+        }
       }
     }
   }

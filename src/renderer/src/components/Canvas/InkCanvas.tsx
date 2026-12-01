@@ -137,6 +137,8 @@ export const InkCanvas: React.FC = () => {
 
   const containerRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const staticCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const rafIdRef = useRef<number | null>(null)
   const cursorDotRef = useRef<HTMLDivElement>(null)
   const imageElementsRef = useRef<Map<string, HTMLImageElement>>(new Map())
 
@@ -180,23 +182,63 @@ export const InkCanvas: React.FC = () => {
     [viewport]
   )
 
-  // 预加载画布贴图
-  useEffect(() => {
-    if (!activeRecord) return
-    for (const ci of activeRecord.canvasImages) {
-      const src = assetCache[ci.assetName]
-      if (src && !imageElementsRef.current.has(ci.assetName)) {
-        const img = new Image()
-        img.src = src
-        img.onload = () => {
-          imageElementsRef.current.set(ci.assetName, img)
-          drawAll()
-        }
-      }
-    }
-  }, [activeRecord?.canvasImages, assetCache])
+  // 1) 渲染动态叠加层（从离屏静态缓存拷贝 + 仅增量画当前笔/印章预览/选区框）
+  const presentFrame = useCallback(() => {
+    rafIdRef.current = null
+    const canvas = canvasRef.current
+    const staticCanvas = staticCanvasRef.current
+    if (!canvas || !staticCanvas) return
 
-  const drawAll = useCallback(() => {
+    const dpr = window.devicePixelRatio || 1
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+
+    ctx.save()
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
+    ctx.drawImage(staticCanvas, 0, 0)
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.translate(viewport.x, viewport.y)
+    ctx.scale(viewport.scale, viewport.scale)
+
+    // 仅重绘当前正在书写的这一笔（O(1) 复杂度）
+    if (activeStrokeRef.current) {
+      drawSmoothStroke(ctx, activeStrokeRef.current, settings.canvas.pressureSensitivity)
+    }
+
+    // 电路元件落位实时预览
+    if (tool === 'stamp' && pendingStamp && hoverWorld) {
+      ctx.save()
+      ctx.globalAlpha = 0.55
+      ctx.translate(hoverWorld.x, hoverWorld.y)
+      ctx.rotate((pendingStamp.rotation * Math.PI) / 180)
+      drawCircuitSymbol(ctx, pendingStamp.kind, pendingStamp.label, '#0284c7')
+      ctx.restore()
+    }
+
+    // 局部框选区域
+    if (selectedRegion && selectedRegion.w > 4 && selectedRegion.h > 4) {
+      ctx.save()
+      ctx.fillStyle = 'rgba(14, 165, 233, 0.08)'
+      ctx.strokeStyle = '#0284c7'
+      ctx.lineWidth = 1.6 / viewport.scale
+      ctx.setLineDash([6 / viewport.scale, 4 / viewport.scale])
+      ctx.fillRect(selectedRegion.x, selectedRegion.y, selectedRegion.w, selectedRegion.h)
+      ctx.strokeRect(selectedRegion.x, selectedRegion.y, selectedRegion.w, selectedRegion.h)
+      ctx.restore()
+    }
+
+    ctx.restore()
+  }, [viewport, settings.canvas.pressureSensitivity, tool, pendingStamp, hoverWorld, selectedRegion])
+
+  const schedulePresent = useCallback(() => {
+    if (rafIdRef.current !== null) return
+    rafIdRef.current = requestAnimationFrame(presentFrame)
+  }, [presentFrame])
+
+  // 2) 重建离屏静态缓存（仅在底纹/视角/落笔完成/擦除/撤销时触发）
+  const rebuildStaticLayer = useCallback(() => {
     const canvas = canvasRef.current
     const container = containerRef.current
     if (!canvas || !container || !activeRecord) return
@@ -204,19 +246,30 @@ export const InkCanvas: React.FC = () => {
     const dpr = window.devicePixelRatio || 1
     const w = container.clientWidth
     const h = container.clientHeight
-    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-      canvas.width = Math.round(w * dpr)
-      canvas.height = Math.round(h * dpr)
+    const targetW = Math.max(1, Math.round(w * dpr))
+    const targetH = Math.max(1, Math.round(h * dpr))
+
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW
+      canvas.height = targetH
+    }
+    if (!staticCanvasRef.current) {
+      staticCanvasRef.current = document.createElement('canvas')
+    }
+    const staticCanvas = staticCanvasRef.current
+    if (staticCanvas.width !== targetW || staticCanvas.height !== targetH) {
+      staticCanvas.width = targetW
+      staticCanvas.height = targetH
     }
 
-    const ctx = canvas.getContext('2d')
+    const ctx = staticCanvas.getContext('2d')
     if (!ctx) return
 
     ctx.save()
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, w, h)
 
-    // 1. 绘制护眼底纹（点阵 / 坐标网格 / 纯白）
+    // 底纹（点阵 / 坐标网格 / 纯白）
     const grid = settings.canvas.grid
     if (grid !== 'blank') {
       const spacing = 28 * viewport.scale
@@ -245,7 +298,6 @@ export const InkCanvas: React.FC = () => {
           }
           ctx.stroke()
 
-          // 主坐标十字轴
           ctx.strokeStyle = isInkTheme ? 'rgba(148,163,184,0.3)' : 'rgba(100,116,139,0.32)'
           ctx.lineWidth = 1.3
           ctx.beginPath()
@@ -260,11 +312,9 @@ export const InkCanvas: React.FC = () => {
       }
     }
 
-    // 2. 应用画布平移与缩放
     ctx.translate(viewport.x, viewport.y)
     ctx.scale(viewport.scale, viewport.scale)
 
-    // 3. 画布贴图（如高数函数图像贴图）
     for (const ci of activeRecord.canvasImages) {
       const img = imageElementsRef.current.get(ci.assetName)
       if (img) {
@@ -279,7 +329,6 @@ export const InkCanvas: React.FC = () => {
     const pressureSens = settings.canvas.pressureSensitivity
     const stampColor = isInkTheme ? '#e2e8f0' : '#0f172a'
 
-    // 4. 绘制当前草稿版本笔迹 + 电路印章
     for (const s of activeRecord.strokes) {
       if (s.layer === 'draft' && s.draftVersion === activeVer) {
         drawSmoothStroke(ctx, s, pressureSens)
@@ -296,7 +345,6 @@ export const InkCanvas: React.FC = () => {
       }
     }
 
-    // 5. 红笔批注层（可一键隐藏供复习重做）
     if (showAnnotations) {
       for (const s of activeRecord.strokes) {
         if (s.layer === 'annotation') {
@@ -315,45 +363,74 @@ export const InkCanvas: React.FC = () => {
       }
     }
 
-    // 6. 正在书写的当前笔迹
-    if (activeStrokeRef.current) {
-      drawSmoothStroke(ctx, activeStrokeRef.current, pressureSens)
-    }
-
-    // 7. 电路元件落位实时预览
-    if (tool === 'stamp' && pendingStamp && hoverWorld) {
-      ctx.save()
-      ctx.globalAlpha = 0.55
-      ctx.translate(hoverWorld.x, hoverWorld.y)
-      ctx.rotate((pendingStamp.rotation * Math.PI) / 180)
-      drawCircuitSymbol(ctx, pendingStamp.kind, pendingStamp.label, '#0284c7')
-      ctx.restore()
-    }
-
-    // 8. 局部框选区域（供发 AI 查马虎）
-    if (selectedRegion && selectedRegion.w > 4 && selectedRegion.h > 4) {
-      ctx.save()
-      ctx.fillStyle = 'rgba(14, 165, 233, 0.08)'
-      ctx.strokeStyle = '#0284c7'
-      ctx.lineWidth = 1.6 / viewport.scale
-      ctx.setLineDash([6 / viewport.scale, 4 / viewport.scale])
-      ctx.fillRect(selectedRegion.x, selectedRegion.y, selectedRegion.w, selectedRegion.h)
-      ctx.strokeRect(selectedRegion.x, selectedRegion.y, selectedRegion.w, selectedRegion.h)
-      ctx.restore()
-    }
-
     ctx.restore()
-  }, [activeRecord, settings, viewport, showAnnotations, isInkTheme, tool, pendingStamp, hoverWorld, selectedRegion])
+    presentFrame()
+  }, [activeRecord, settings.canvas.grid, settings.canvas.pressureSensitivity, viewport, showAnnotations, isInkTheme, presentFrame])
+
+  // 预加载画布贴图
+  useEffect(() => {
+    if (!activeRecord) return
+    for (const ci of activeRecord.canvasImages) {
+      const src = assetCache[ci.assetName]
+      if (src && !imageElementsRef.current.has(ci.assetName)) {
+        const img = new Image()
+        img.src = src
+        img.onload = () => {
+          imageElementsRef.current.set(ci.assetName, img)
+          rebuildStaticLayer()
+        }
+      }
+    }
+  }, [activeRecord?.canvasImages, assetCache, rebuildStaticLayer])
 
   useEffect(() => {
-    drawAll()
-  }, [drawAll])
+    rebuildStaticLayer()
+  }, [rebuildStaticLayer])
 
   useEffect(() => {
-    const onResize = () => drawAll()
+    presentFrame()
+  }, [presentFrame])
+
+  useEffect(() => {
+    const onResize = () => rebuildStaticLayer()
     window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
-  }, [drawAll])
+    return () => {
+      window.removeEventListener('resize', onResize)
+      if (rafIdRef.current !== null) cancelAnimationFrame(rafIdRef.current)
+    }
+  }, [rebuildStaticLayer])
+
+  // 原生 non-passive wheel 监听：彻底修复 Ctrl+滚轮缩放画布被 Chromium 整页缩放劫持的问题
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const onWheelNative = (e: WheelEvent) => {
+      e.preventDefault()
+      if (e.ctrlKey || e.metaKey) {
+        const rect = canvas.getBoundingClientRect()
+        const mx = e.clientX - rect.left
+        const my = e.clientY - rect.top
+        const factor = e.deltaY < 0 ? 1.1 : 0.91
+        setViewport((v) => {
+          const nextScale = Math.min(4, Math.max(0.35, v.scale * factor))
+          const ratio = nextScale / v.scale
+          return {
+            scale: nextScale,
+            x: mx - (mx - v.x) * ratio,
+            y: my - (my - v.y) * ratio
+          }
+        })
+      } else {
+        setViewport((v) => ({
+          ...v,
+          x: v.x - e.deltaX,
+          y: v.y - e.deltaY
+        }))
+      }
+    }
+    canvas.addEventListener('wheel', onWheelNative, { passive: false })
+    return () => canvas.removeEventListener('wheel', onWheelNative)
+  }, [])
 
   // 键盘快捷键：Space 平移、R 旋转印章、Ctrl+Z/Y 撤回重做、Esc 清除选区/印章
   useEffect(() => {
@@ -621,7 +698,7 @@ export const InkCanvas: React.FC = () => {
         isStraight: e.shiftKey,
         points: [firstPt]
       }
-      drawAll()
+      schedulePresent()
     }
   }
 
@@ -671,23 +748,30 @@ export const InkCanvas: React.FC = () => {
 
     if (inter.mode === 'draw' && activeStrokeRef.current) {
       const stk = activeStrokeRef.current
-      const pts = stk.points
-      const last = pts[pts.length - 1]
-      const rawP = e.pointerType === 'pen' ? Math.max(0.08, e.pressure || 0.5) : 0.5
       const smooth = settings.canvas.smoothing
+      // 使用 getCoalescedEvents 提取数位板 200Hz 高采样点，同时按 1.2px 距离抽稀避免点数组无限膨胀
+      const nativeEv = e.nativeEvent
+      const coalesced =
+        typeof nativeEv.getCoalescedEvents === 'function' ? nativeEv.getCoalescedEvents() : [nativeEv]
+      const minStep = 1.2 / viewport.scale
 
-      // 轻微指数平滑，治手抖又不牺牲数位板跟手度
-      const nx = last.x + (world.x - last.x) * (1 - smooth * 0.55)
-      const ny = last.y + (world.y - last.y) * (1 - smooth * 0.55)
-      const np = last.pressure + (rawP - last.pressure) * 0.45
+      for (const ev of coalesced) {
+        const wpt = screenToWorld(ev.clientX, ev.clientY)
+        const pts = stk.points
+        const last = pts[pts.length - 1]
+        const rawP = ev.pointerType === 'pen' ? Math.max(0.08, ev.pressure || 0.5) : 0.5
+        const nx = last.x + (wpt.x - last.x) * (1 - smooth * 0.55)
+        const ny = last.y + (wpt.y - last.y) * (1 - smooth * 0.55)
+        const np = last.pressure + (rawP - last.pressure) * 0.45
 
-      if (Math.hypot(nx - last.x, ny - last.y) < 0.7) return
-      if (stk.isStraight) {
-        stk.points = [pts[0], { x: world.x, y: world.y, pressure: np, t: Date.now() }]
-      } else {
-        pts.push({ x: nx, y: ny, pressure: np, t: Date.now() })
+        if (Math.hypot(nx - last.x, ny - last.y) < minStep) continue
+        if (stk.isStraight) {
+          stk.points = [pts[0], { x: wpt.x, y: wpt.y, pressure: np, t: Date.now() }]
+        } else if (pts.length < 4000) {
+          pts.push({ x: nx, y: ny, pressure: np, t: Date.now() })
+        }
       }
-      drawAll()
+      schedulePresent()
     }
   }
 
@@ -713,32 +797,6 @@ export const InkCanvas: React.FC = () => {
 
     interactionRef.current.mode = 'none'
     interactionRef.current.pointerId = -1
-  }
-
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault()
-    if (e.ctrlKey || e.metaKey) {
-      const rect = canvasRef.current?.getBoundingClientRect()
-      if (!rect) return
-      const mx = e.clientX - rect.left
-      const my = e.clientY - rect.top
-      const factor = e.deltaY < 0 ? 1.1 : 0.91
-      setViewport((v) => {
-        const nextScale = Math.min(4, Math.max(0.35, v.scale * factor))
-        const ratio = nextScale / v.scale
-        return {
-          scale: nextScale,
-          x: mx - (mx - v.x) * ratio,
-          y: my - (my - v.y) * ratio
-        }
-      })
-    } else {
-      setViewport((v) => ({
-        ...v,
-        x: v.x - e.deltaX,
-        y: v.y - e.deltaY
-      }))
-    }
   }
 
   // 局部框选快捷操作（发 AI 查马虎 / 提示 / 讲解 / 复制图）
@@ -883,7 +941,6 @@ export const InkCanvas: React.FC = () => {
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
-          onWheel={handleWheel}
         />
 
         {/* OneNote 风格零延迟悬板笔尖点 */}

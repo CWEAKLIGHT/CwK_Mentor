@@ -8,8 +8,13 @@ import { updateSm2Schedule } from '../src/shared/sm2'
 import { createDefaultSettings } from '../src/shared/defaults'
 import { VaultStore } from '../src/main/vault/vaultStore'
 import { executeMemoryTool } from '../src/main/ai/memoryTools'
-import { runDirectApiTurn, testDirectApiConnection } from '../src/main/ai/directApiEngine'
-import { AcpClientManager } from '../src/main/ai/acpEngine'
+import {
+  buildChatRequestBody,
+  isReasoningModelName,
+  runDirectApiTurn,
+  testDirectApiConnection
+} from '../src/main/ai/directApiEngine'
+import { AcpClientManager, evaluateAcpPermissionRequest } from '../src/main/ai/acpEngine'
 
 const tempDirs: string[] = []
 function makeTempVault(): VaultStore {
@@ -324,5 +329,133 @@ describe('自动历史存储、Embedding 向量 API 与 AI 记忆工具', () => 
     expect(vault.deleteGalleryItem(g1.id)).toBe(true)
     expect(vault.listGallery('circuits')).toHaveLength(0)
     expect(vault.listGallery('calculus')).toHaveLength(1)
+  })
+})
+
+describe('工程可靠性与安全加固回归测试', () => {
+  const tinyPng =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+
+  it('P0-4: 画布增量保存 saveCanvasState 不会覆盖主进程刚写入的 AI 回复与笔记', () => {
+    const vault = makeTempVault()
+    const rec = vault.createRecord('circuits', '竞态测试题')
+
+    // 模拟主进程 AI 回合结束追加回复与总结
+    vault.saveRecord({
+      ...rec,
+      summary: 'AI 写入的精炼总结',
+      messages: [
+        { id: 'm1', role: 'assistant', content: '这里移项漏了负号', createdAt: Date.now() }
+      ]
+    })
+
+    // 模拟渲染进程拿着旧快照继续画画后增量保存画布状态
+    vault.saveCanvasState(rec.id, {
+      strokes: [
+        {
+          id: 's1',
+          layer: 'draft',
+          draftVersion: 1,
+          color: '#000',
+          baseWidth: 2,
+          opacity: 1,
+          points: [{ x: 10, y: 20, pressure: 0.5, t: 1 }]
+        }
+      ]
+    })
+
+    const latest = vault.getRecord(rec.id)!
+    expect(latest.strokes).toHaveLength(1)
+    expect(latest.messages).toHaveLength(1)
+    expect(latest.messages[0].content).toContain('移项漏了负号')
+    expect(latest.summary).toBe('AI 写入的精炼总结')
+  })
+
+  it('P0-5: 配置文件 JSON 损坏时自动生成 .corrupt 备份而不静默覆盖', () => {
+    const vault = makeTempVault()
+    fs.writeFileSync(vault.settingsPath, '{ broken json !!!', 'utf8')
+    const settings = vault.getSettings()
+    expect(settings.activeEngine).toBe('api')
+    const backups = fs.readdirSync(vault.rootDir).filter((f) => f.startsWith('settings.json.corrupt-'))
+    expect(backups.length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('P0-6: 删除记录同步回收该记录独占的 assets 图片且不误删图库图片', () => {
+    const vault = makeTempVault()
+    const rec = vault.createRecord('calculus', '资源回收测试')
+    const probAsset = vault.saveAssetDataUrl(tinyPng, 'prob')
+    const turnAsset = vault.saveAssetDataUrl(tinyPng, 'turn')
+    const galItem = vault.addGalleryItem('calculus', tinyPng, '图库图')
+
+    vault.saveRecord({
+      ...rec,
+      problemImages: [{ id: 'p1', assetName: probAsset, caption: '题图', createdAt: Date.now() }],
+      messages: [{ id: 'm1', role: 'user', content: '看图', images: [turnAsset], createdAt: Date.now() }]
+    })
+
+    expect(fs.existsSync(vault.getAssetPath(probAsset))).toBe(true)
+    expect(fs.existsSync(vault.getAssetPath(turnAsset))).toBe(true)
+    expect(fs.existsSync(vault.getAssetPath(galItem.assetName))).toBe(true)
+
+    vault.deleteRecord(rec.id)
+
+    expect(fs.existsSync(vault.getAssetPath(probAsset))).toBe(false)
+    expect(fs.existsSync(vault.getAssetPath(turnAsset))).toBe(false)
+    // 图库图片仍应安全保留
+    expect(fs.existsSync(vault.getAssetPath(galItem.assetName))).toBe(true)
+  })
+
+  it('P1-7: ACP 权限网关仅放行记忆库内安全读写，严格拦截 shell 执行与越界路径', () => {
+    const vault = makeTempVault()
+    const insidePath = path.join(vault.notesDir, 'rec_1.md')
+    const outsidePath = path.resolve(vault.rootDir, '..', 'outside_secret.txt')
+
+    expect(
+      evaluateAcpPermissionRequest({ toolCall: { kind: 'edit', locations: [{ path: insidePath }] } }, vault.rootDir)
+        .allow
+    ).toBe(true)
+
+    expect(
+      evaluateAcpPermissionRequest({ toolCall: { kind: 'edit', locations: [{ path: outsidePath }] } }, vault.rootDir)
+        .allow
+    ).toBe(false)
+
+    expect(
+      evaluateAcpPermissionRequest({ toolCall: { kind: 'execute', title: 'Run shell command' } }, vault.rootDir).allow
+    ).toBe(false)
+
+    expect(
+      evaluateAcpPermissionRequest({ toolCall: { kind: 'delete', locations: [{ path: insidePath }] } }, vault.rootDir)
+        .allow
+    ).toBe(false)
+  })
+
+  it('P3-27: 推理模型自动省略 temperature 并使用 max_completion_tokens', () => {
+    expect(isReasoningModelName('o3-mini')).toBe(true)
+    expect(isReasoningModelName('gpt-5')).toBe(true)
+    expect(isReasoningModelName('deepseek-reasoner')).toBe(true)
+    expect(isReasoningModelName('gpt-4o')).toBe(false)
+
+    const reasoningReq = buildChatRequestBody({
+      model: 'gpt-5',
+      messages: [{ role: 'user', content: 'hi' }],
+      temperature: 0.3,
+      maxTokens: 2048,
+      stream: true
+    })
+    expect(reasoningReq.temperature).toBeUndefined()
+    expect(reasoningReq.max_tokens).toBeUndefined()
+    expect(reasoningReq.max_completion_tokens).toBe(2048)
+
+    const normalReq = buildChatRequestBody({
+      model: 'gpt-4o',
+      messages: [{ role: 'user', content: 'hi' }],
+      temperature: 0.3,
+      maxTokens: 2048,
+      stream: true
+    })
+    expect(normalReq.temperature).toBe(0.3)
+    expect(normalReq.max_tokens).toBe(2048)
+    expect(normalReq.max_completion_tokens).toBeUndefined()
   })
 })

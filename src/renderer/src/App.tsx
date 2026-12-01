@@ -1,21 +1,38 @@
-import React, { useEffect } from 'react'
+import React, { Suspense, lazy, useEffect } from 'react'
 import { Pin, BookMarked, PanelRightClose, PanelRightOpen, SlidersHorizontal, CircleDot, LayoutGrid } from 'lucide-react'
 import { DEFAULT_SUBJECTS, type SubjectId } from '../../shared/types'
 import { useAppStore } from './store/useAppStore'
 import { InkCanvas } from './components/Canvas/InkCanvas'
 import { MentorSidebar } from './components/Mentor/MentorSidebar'
-import { CommandPalette } from './components/CommandPalette/CommandPalette'
-import { CircuitToolModal } from './components/Tools/CircuitToolModal'
-import { MatrixToolModal } from './components/Tools/MatrixToolModal'
-import { CalculusToolModal } from './components/Tools/CalculusToolModal'
-import { HistoryMemoryModal } from './components/Tools/HistoryMemoryModal'
-import { GalleryModal } from './components/Tools/GalleryModal'
-import { SettingsModal } from './components/Tools/SettingsModal'
+
+// 隐藏按需弹窗全部懒加载，大幅削减首屏 JS 体积
+const CommandPalette = lazy(() =>
+  import('./components/CommandPalette/CommandPalette').then((m) => ({ default: m.CommandPalette }))
+)
+const CircuitToolModal = lazy(() =>
+  import('./components/Tools/CircuitToolModal').then((m) => ({ default: m.CircuitToolModal }))
+)
+const MatrixToolModal = lazy(() =>
+  import('./components/Tools/MatrixToolModal').then((m) => ({ default: m.MatrixToolModal }))
+)
+const CalculusToolModal = lazy(() =>
+  import('./components/Tools/CalculusToolModal').then((m) => ({ default: m.CalculusToolModal }))
+)
+const HistoryMemoryModal = lazy(() =>
+  import('./components/Tools/HistoryMemoryModal').then((m) => ({ default: m.HistoryMemoryModal }))
+)
+const GalleryModal = lazy(() =>
+  import('./components/Tools/GalleryModal').then((m) => ({ default: m.GalleryModal }))
+)
+const SettingsModal = lazy(() =>
+  import('./components/Tools/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+)
 
 export const App: React.FC = () => {
   const ready = useAppStore((s) => s.ready)
   const settings = useAppStore((s) => s.settings)
   const activeRecord = useAppStore((s) => s.activeRecord)
+  const activeModal = useAppStore((s) => s.activeModal)
   const mentorOpen = useAppStore((s) => s.mentorOpen)
   const alwaysOnTop = useAppStore((s) => s.alwaysOnTop)
   const toast = useAppStore((s) => s.toast)
@@ -25,6 +42,7 @@ export const App: React.FC = () => {
   const toggleAlwaysOnTop = useAppStore((s) => s.toggleAlwaysOnTop)
   const setActiveModal = useAppStore((s) => s.setActiveModal)
   const mutateActiveRecord = useAppStore((s) => s.mutateActiveRecord)
+  const flushPendingSave = useAppStore((s) => s.flushPendingSave)
   const addProblemImage = useAppStore((s) => s.addProblemImage)
   const handleStreamEvent = useAppStore((s) => s.handleStreamEvent)
   const openRecord = useAppStore((s) => s.openRecord)
@@ -44,7 +62,7 @@ export const App: React.FC = () => {
     document.documentElement.style.fontSize = `${Math.round(fs * 1.07 + 1)}px`
   }, [settings.canvas.fontSize])
 
-  // 订阅主进程事件：全局截屏、AI 流式回复、ACP 外部笔记编辑同步、全屏批注图库新增
+  // 订阅主进程事件：流式回复、全局截屏、ACP 外部修改、图库更新、关窗前同步落盘、快捷键冲突提示
   useEffect(() => {
     const offStream = window.cwk.onMentorStream((ev) => handleStreamEvent(ev))
     const offCap = window.cwk.onCapturedImage((dataUrl) => {
@@ -60,13 +78,31 @@ export const App: React.FC = () => {
     const offGal = window.cwk.onGalleryUpdated(() => {
       void refreshGallery()
     })
+    const offFlush = window.cwk.onFlushBeforeQuit(() => {
+      void flushPendingSave().finally(() => {
+        window.cwk.notifyFlushDone()
+      })
+    })
+    const offShortcutWarn = window.cwk.onShortcutWarning((msg) => {
+      showToast(msg)
+    })
     return () => {
       offStream()
       offCap()
       offExt()
       offGal()
+      offFlush()
+      offShortcutWarn()
     }
-  }, [handleStreamEvent, addProblemImage, refreshRecords, refreshGallery, openRecord, showToast])
+  }, [
+    handleStreamEvent,
+    addProblemImage,
+    refreshRecords,
+    refreshGallery,
+    openRecord,
+    flushPendingSave,
+    showToast
+  ])
 
   // 当科目或科目名称变动时，自动同步悬浮球目标科目并刷新该科目专属图库
   useEffect(() => {
@@ -75,7 +111,7 @@ export const App: React.FC = () => {
     void refreshGallery()
   }, [activeRecord?.subject, settings.subjects, syncOverlaySubject, refreshGallery])
 
-  // 全局快捷键：Ctrl+K 唤出隐藏工具面板，Ctrl+V 剪贴板图片直接贴进题干
+  // 全局快捷键：Ctrl+K 唤出工具箱，Ctrl+V 剪贴板图片直接贴进题干
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -120,7 +156,7 @@ export const App: React.FC = () => {
         color: 'var(--text-primary)'
       }}
     >
-      {/* 极简无压迫感顶栏（仅 36px，留白通透） */}
+      {/* 极简无压迫感顶栏 */}
       <header
         className="h-9 px-3 border-b flex items-center justify-between gap-2 shrink-0 app-drag"
         style={{
@@ -174,7 +210,6 @@ export const App: React.FC = () => {
           )}
         </div>
 
-        {/* 右侧极简图标，避开 Windows 窗口控制按钮区 */}
         <div className="flex items-center gap-1 pr-[136px] app-no-drag">
           <button
             onClick={() => setActiveModal('command')}
@@ -224,7 +259,7 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* 主工作区：纯净数位板画布 + 可折叠 AI 导师侧栏 */}
+      {/* 主工作区 */}
       <main className="flex-1 flex min-h-0 relative">
         {ready ? (
           <>
@@ -238,14 +273,18 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {/* 隐藏式按需弹出层（平时零占位） */}
-      <CommandPalette />
-      <CircuitToolModal />
-      <MatrixToolModal />
-      <CalculusToolModal />
-      <HistoryMemoryModal />
-      <GalleryModal />
-      <SettingsModal />
+      {/* 懒加载按需弹出层 */}
+      {activeModal !== 'none' && (
+        <Suspense fallback={null}>
+          {activeModal === 'command' && <CommandPalette />}
+          {activeModal === 'circuits' && <CircuitToolModal />}
+          {activeModal === 'matrix' && <MatrixToolModal />}
+          {activeModal === 'calculus' && <CalculusToolModal />}
+          {activeModal === 'history' && <HistoryMemoryModal />}
+          {activeModal === 'gallery' && <GalleryModal />}
+          {activeModal === 'settings' && <SettingsModal />}
+        </Suspense>
+      )}
 
       {/* 轻提示 Toast */}
       {toast && (

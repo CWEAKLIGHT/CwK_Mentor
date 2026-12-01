@@ -5,8 +5,20 @@ directories:
   output: release
 files:
   - out/**/*
+  - build/icon.png
   - package.json
-  - node_modules/**/*
+  - node_modules/https-proxy-agent/**/*
+  - node_modules/socks-proxy-agent/**/*
+  - node_modules/socks/**/*
+  - node_modules/agent-base/**/*
+  - node_modules/debug/**/*
+  - node_modules/ms/**/*
+  - node_modules/ip-address/**/*
+  - node_modules/smart-buffer/**/*
+  - node_modules/jsbn/**/*
+  - node_modules/sprintf-js/**/*
+  - "!node_modules/**/*.map"
+  - "!node_modules/**/*.d.ts"
 asar: true
 forceCodeSigning: false
 win:

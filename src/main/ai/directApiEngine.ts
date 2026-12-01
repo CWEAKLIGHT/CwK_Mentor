@@ -19,6 +19,47 @@ interface OpenAiToolCallAcc {
   arguments: string
 }
 
+/**
+ * 识别不支持 temperature 或要求 max_completion_tokens 的推理系列模型
+ */
+export function isReasoningModelName(model: string): boolean {
+  const m = model.trim().toLowerCase()
+  return (
+    /^o[134]($|[-._])/.test(m) ||
+    /^gpt-5($|[-._])/.test(m) ||
+    m.includes('deepseek-reasoner') ||
+    m.includes('deepseek-r1')
+  )
+}
+
+export function buildChatRequestBody(params: {
+  model: string
+  messages: Array<Record<string, any>>
+  temperature?: number
+  maxTokens?: number
+  stream: boolean
+  tools?: readonly unknown[]
+}): Record<string, any> {
+  const model = params.model || 'gpt-4o'
+  const reasoning = isReasoningModelName(model)
+  const body: Record<string, any> = {
+    model,
+    messages: params.messages,
+    stream: params.stream
+  }
+  if (reasoning) {
+    if (params.maxTokens) body.max_completion_tokens = params.maxTokens
+  } else {
+    body.temperature = params.temperature ?? 0.3
+    if (params.maxTokens) body.max_tokens = params.maxTokens
+  }
+  if (params.tools && params.tools.length > 0) {
+    body.tools = params.tools
+    body.tool_choice = 'auto'
+  }
+  return body
+}
+
 function resolveChatCompletionsUrl(baseUrl: string): string {
   const clean = baseUrl.trim().replace(/\/+$/, '')
   if (clean.endsWith('/chat/completions')) return clean
@@ -63,6 +104,12 @@ export async function testDirectApiConnection(settings: AppSettings): Promise<Te
   } catch (err) {
     // 某些中转站不开放 /models，回退做一个极小 token 的 /chat/completions 探测
     try {
+      const probeBody = buildChatRequestBody({
+        model: api.model || 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'ping' }],
+        maxTokens: 16,
+        stream: false
+      })
       await requestJson({
         url: resolveChatCompletionsUrl(api.baseUrl),
         method: 'POST',
@@ -70,11 +117,7 @@ export async function testDirectApiConnection(settings: AppSettings): Promise<Te
           ...headers,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({
-          model: api.model || 'gpt-4o-mini',
-          max_tokens: 5,
-          messages: [{ role: 'user', content: 'ping' }]
-        }),
+        body: JSON.stringify(probeBody),
         proxy: api.proxy,
         timeoutMs: 15_000
       })
@@ -148,17 +191,14 @@ export async function runDirectApiTurn(params: {
 
   // 最多允许 5 轮 Tool Calling（AI 查历史 -> 读档案 -> 改保存内容 -> 输出回答）
   for (let round = 0; round < 5; round++) {
-    const bodyObj: Record<string, any> = {
+    const bodyObj = buildChatRequestBody({
       model: api.model || 'gpt-4o',
       messages,
       temperature: api.temperature ?? 0.3,
-      max_tokens: api.maxTokens ?? 4096,
-      stream: true
-    }
-    if (api.enableMemoryTools) {
-      bodyObj.tools = MEMORY_OPENAI_TOOLS
-      bodyObj.tool_choice = 'auto'
-    }
+      maxTokens: api.maxTokens ?? 4096,
+      stream: true,
+      tools: api.enableMemoryTools ? MEMORY_OPENAI_TOOLS : undefined
+    })
 
     let roundText = ''
     const toolCallsByIndex = new Map<number, OpenAiToolCallAcc>()

@@ -3,8 +3,14 @@ import path from 'path'
 import crypto from 'crypto'
 import type {
   AppSettings,
+  CanvasImageItem,
+  CanvasStamp,
   GalleryItem,
   MasteryLevel,
+  PinnedCard,
+  ProblemAttachment,
+  ReviewSchedule,
+  Stroke,
   StudyRecord,
   StudyRecordSummary,
   SubjectId,
@@ -14,6 +20,7 @@ import type {
 import { createDefaultSettings, createEmptyRecord } from '../../shared/defaults'
 import { cosineSimilarity, lexicalSimilarity } from '../../shared/mathTools'
 import { requestJson } from '../ai/httpProxy'
+import { logger } from '../logger'
 
 interface VectorEntry {
   recordId: string
@@ -29,18 +36,70 @@ interface VectorIndexFile {
   entries: Record<string, VectorEntry>
 }
 
+export interface CanvasStatePatch {
+  title?: string
+  subject?: SubjectId
+  problemText?: string
+  problemImages?: ProblemAttachment[]
+  strokes?: Stroke[]
+  stamps?: CanvasStamp[]
+  pinnedCards?: PinnedCard[]
+  canvasImages?: CanvasImageItem[]
+  activeDraftVersion?: number
+  draftVersionCount?: number
+  mastery?: MasteryLevel
+  review?: ReviewSchedule
+}
+
 export interface SecretCodec {
   encrypt(plain: string): string
-  decrypt(stored: string): string
+  decrypt(stored: string): { value: string; failed?: boolean }
 }
 
 const noopCodec: SecretCodec = {
   encrypt: (p) => p,
-  decrypt: (s) => s
+  decrypt: (s) => ({ value: s })
 }
 
 /**
- * 本地自动化历史存储 + 向量记忆库 + ACP Markdown 镜像同步引擎
+ * 原子写入文件：先写同目录临时文件再 rename 替换，断电或异常不损坏原文件
+ */
+export function atomicWriteFileSync(filePath: string, content: string | Buffer): void {
+  const dir = path.dirname(filePath)
+  fs.mkdirSync(dir, { recursive: true })
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
+  )
+  try {
+    fs.writeFileSync(tmpPath, content)
+    fs.renameSync(tmpPath, filePath)
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+    } catch {
+      // ignore cleanup error
+    }
+    throw err
+  }
+}
+
+/**
+ * 备份损坏的 JSON 文件，避免静默重置把原数据永久销毁
+ */
+function backupCorruptFile(filePath: string, scope: string, err: unknown): void {
+  try {
+    if (!fs.existsSync(filePath)) return
+    const backupPath = `${filePath}.corrupt-${Date.now()}`
+    fs.copyFileSync(filePath, backupPath)
+    logger.error(scope, `JSON 解析失败，已备份原文件至 ${backupPath}`, err)
+  } catch (backupErr) {
+    logger.error(scope, `备份损坏文件失败: ${filePath}`, backupErr)
+  }
+}
+
+/**
+ * 本地自动化历史存储 + 向量记忆库 + 内存摘要缓存 + 原子写盘 + 资源垃圾回收
  */
 export class VaultStore {
   readonly rootDir: string
@@ -55,8 +114,12 @@ export class VaultStore {
   private codec: SecretCodec
   private vectorIndex: VectorIndexFile = { version: 1, entries: {} }
   private galleryItems: GalleryItem[] = []
+  private summaryCache = new Map<string, StudyRecordSummary>()
+  private docTextCache = new Map<string, string>()
+  private rawEncryptedSecrets = { apiKey: '', embeddingApiKey: '' }
   private notesWatcher: fs.FSWatcher | null = null
   private selfWritingNotes = new Set<string>()
+  private indexMdTimer: ReturnType<typeof setTimeout> | null = null
   private onExternalChange?: (recordId: string) => void
 
   constructor(rootDir: string, codec?: SecretCodec) {
@@ -76,6 +139,49 @@ export class VaultStore {
 
     this.loadVectors()
     this.loadGallery()
+    this.warmRecordCaches()
+  }
+
+  // ==================== 内存缓存预热与单条增量维护 ====================
+
+  private buildSummary(rec: StudyRecord): StudyRecordSummary {
+    return {
+      id: rec.id,
+      title: rec.title,
+      subject: rec.subject,
+      tags: rec.tags || [],
+      pitfalls: rec.pitfalls || [],
+      summary: rec.summary || '',
+      mastery: rec.mastery || 'unseen',
+      dueAt: rec.review?.dueAt ?? rec.createdAt,
+      updatedAt: rec.updatedAt,
+      createdAt: rec.createdAt,
+      messageCount: rec.messages?.length ?? 0,
+      hasEmbedding: Boolean(this.vectorIndex.entries[rec.id])
+    }
+  }
+
+  private updateCachesForRecord(rec: StudyRecord): void {
+    this.summaryCache.set(rec.id, this.buildSummary(rec))
+    this.docTextCache.set(rec.id, this.buildRecordDocumentText(rec))
+  }
+
+  private warmRecordCaches(): void {
+    this.summaryCache.clear()
+    this.docTextCache.clear()
+    if (!fs.existsSync(this.recordsDir)) return
+    const files = fs.readdirSync(this.recordsDir).filter((f) => f.endsWith('.json'))
+    for (const file of files) {
+      const full = path.join(this.recordsDir, file)
+      try {
+        const rec = JSON.parse(fs.readFileSync(full, 'utf8')) as StudyRecord
+        if (rec && rec.id) {
+          this.updateCachesForRecord(rec)
+        }
+      } catch (err) {
+        backupCorruptFile(full, 'VaultStore.warmRecordCaches', err)
+      }
+    }
   }
 
   // ==================== 设置与加密存储 ====================
@@ -99,9 +205,10 @@ export class VaultStore {
           ...defaults.acp,
           ...(raw.acp || {}),
           proxy: { ...defaults.acp.proxy, ...(raw.acp?.proxy || {}) },
-          profiles: Array.isArray(raw.acp?.profiles) && raw.acp.profiles.length > 0
-            ? raw.acp.profiles
-            : defaults.acp.profiles
+          profiles:
+            Array.isArray(raw.acp?.profiles) && raw.acp.profiles.length > 0
+              ? raw.acp.profiles
+              : defaults.acp.profiles
         },
         embedding: {
           ...defaults.embedding,
@@ -116,10 +223,30 @@ export class VaultStore {
             ? raw.subjects
             : defaults.subjects
       }
-      if (merged.api.apiKey) merged.api.apiKey = this.codec.decrypt(merged.api.apiKey)
-      if (merged.embedding.apiKey) merged.embedding.apiKey = this.codec.decrypt(merged.embedding.apiKey)
+      if (merged.api.apiKey) {
+        const dec = this.codec.decrypt(merged.api.apiKey)
+        if (dec.failed) {
+          // 保留磁盘原密文，避免下次保存非密文设置时静默抹掉
+          this.rawEncryptedSecrets.apiKey = merged.api.apiKey
+          logger.warn('VaultStore', 'API Key 解密失败，已保留原密文防止静默覆盖')
+        } else {
+          this.rawEncryptedSecrets.apiKey = ''
+        }
+        merged.api.apiKey = dec.value
+      }
+      if (merged.embedding.apiKey) {
+        const dec = this.codec.decrypt(merged.embedding.apiKey)
+        if (dec.failed) {
+          this.rawEncryptedSecrets.embeddingApiKey = merged.embedding.apiKey
+          logger.warn('VaultStore', 'Embedding API Key 解密失败，已保留原密文防止静默覆盖')
+        } else {
+          this.rawEncryptedSecrets.embeddingApiKey = ''
+        }
+        merged.embedding.apiKey = dec.value
+      }
       return merged
-    } catch {
+    } catch (err) {
+      backupCorruptFile(this.settingsPath, 'VaultStore.getSettings', err)
       return defaults
     }
   }
@@ -128,15 +255,23 @@ export class VaultStore {
     const toWrite: AppSettings = structuredClone(settings)
     if (toWrite.api.apiKey) {
       toWrite.api.apiKey = this.codec.encrypt(toWrite.api.apiKey)
+      this.rawEncryptedSecrets.apiKey = ''
+    } else if (this.rawEncryptedSecrets.apiKey) {
+      toWrite.api.apiKey = this.rawEncryptedSecrets.apiKey
     }
+
     if (toWrite.embedding.apiKey) {
       toWrite.embedding.apiKey = this.codec.encrypt(toWrite.embedding.apiKey)
+      this.rawEncryptedSecrets.embeddingApiKey = ''
+    } else if (this.rawEncryptedSecrets.embeddingApiKey) {
+      toWrite.embedding.apiKey = this.rawEncryptedSecrets.embeddingApiKey
     }
-    fs.writeFileSync(this.settingsPath, JSON.stringify(toWrite, null, 2), 'utf8')
+
+    atomicWriteFileSync(this.settingsPath, JSON.stringify(toWrite, null, 2))
     return settings
   }
 
-  // ==================== 图片资源存储 ====================
+  // ==================== 图片资源存储与回收 ====================
 
   saveAssetDataUrl(dataUrl: string, prefix = 'img'): string {
     const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/)
@@ -148,7 +283,7 @@ export class VaultStore {
     const buf = Buffer.from(match[2], 'base64')
     const hash = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 12)
     const fileName = `${prefix}_${Date.now()}_${hash}.${ext}`
-    fs.writeFileSync(path.join(this.assetsDir, fileName), buf)
+    atomicWriteFileSync(path.join(this.assetsDir, fileName), buf)
     return fileName
   }
 
@@ -160,10 +295,53 @@ export class VaultStore {
   readAssetAsDataUrl(assetName: string): string | null {
     const full = this.getAssetPath(assetName)
     if (!fs.existsSync(full)) return null
-    const ext = path.extname(full).toLowerCase()
-    const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : 'image/png'
-    const b64 = fs.readFileSync(full).toString('base64')
-    return `data:${mime};base64,${b64}`
+    try {
+      const ext = path.extname(full).toLowerCase()
+      const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : 'image/png'
+      const b64 = fs.readFileSync(full).toString('base64')
+      return `data:${mime};base64,${b64}`
+    } catch (err) {
+      logger.warn('VaultStore', `读取图片资源失败: ${assetName}`, err)
+      return null
+    }
+  }
+
+  private collectRecordAssetNames(rec: StudyRecord): Set<string> {
+    const set = new Set<string>()
+    for (const p of rec.problemImages || []) if (p.assetName) set.add(path.basename(p.assetName))
+    for (const ci of rec.canvasImages || []) if (ci.assetName) set.add(path.basename(ci.assetName))
+    for (const msg of rec.messages || []) {
+      for (const img of msg.images || []) {
+        if (img && !img.startsWith('data:')) set.add(path.basename(img))
+      }
+    }
+    return set
+  }
+
+  private garbageCollectAssets(candidates: Set<string>, excludeRecordId: string): void {
+    if (candidates.size === 0) return
+    const referenced = new Set<string>()
+    for (const g of this.galleryItems) {
+      referenced.add(path.basename(g.assetName))
+    }
+    for (const id of this.summaryCache.keys()) {
+      if (id === excludeRecordId) continue
+      const other = this.getRecord(id)
+      if (!other) continue
+      for (const name of this.collectRecordAssetNames(other)) {
+        referenced.add(name)
+      }
+    }
+
+    for (const assetName of candidates) {
+      if (referenced.has(assetName)) continue
+      try {
+        const full = this.getAssetPath(assetName)
+        if (fs.existsSync(full)) fs.unlinkSync(full)
+      } catch (err) {
+        logger.warn('VaultStore', `回收孤儿资源失败: ${assetName}`, err)
+      }
+    }
   }
 
   // ==================== 学习记录自动存储 ====================
@@ -189,22 +367,60 @@ export class VaultStore {
     if (!fs.existsSync(p)) return null
     try {
       return JSON.parse(fs.readFileSync(p, 'utf8')) as StudyRecord
-    } catch {
+    } catch (err) {
+      backupCorruptFile(p, 'VaultStore.getRecord', err)
       return null
     }
   }
 
-  saveRecord(record: StudyRecord, options?: { skipMirror?: boolean }): StudyRecord {
+  saveRecord(record: StudyRecord, options?: { skipMirror?: boolean; skipIndexMd?: boolean }): StudyRecord {
     const next: StudyRecord = {
       ...record,
       updatedAt: Date.now()
     }
-    fs.writeFileSync(this.recordPath(next.id), JSON.stringify(next, null, 2), 'utf8')
+    atomicWriteFileSync(this.recordPath(next.id), JSON.stringify(next, null, 2))
+    this.updateCachesForRecord(next)
     if (!options?.skipMirror) {
       this.writeNoteMirror(next)
-      this.writeVaultIndexMd()
+      if (!options?.skipIndexMd) {
+        this.scheduleVaultIndexMd()
+      }
     }
     return next
+  }
+
+  /**
+   * 渲染进程画布增量保存：只更新画布与题目外观字段，绝对不覆盖主进程刚写入的 messages / summary / tags / pitfalls！
+   */
+  saveCanvasState(id: string, patch: CanvasStatePatch): StudyRecord | null {
+    const existing = this.getRecord(id)
+    if (!existing) return null
+    const metaChanged =
+      (patch.title !== undefined && patch.title !== existing.title) ||
+      (patch.subject !== undefined && patch.subject !== existing.subject) ||
+      (patch.mastery !== undefined && patch.mastery !== existing.mastery)
+
+    const merged: StudyRecord = {
+      ...existing,
+      ...(patch.title !== undefined ? { title: patch.title } : {}),
+      ...(patch.subject !== undefined ? { subject: patch.subject } : {}),
+      ...(patch.problemText !== undefined ? { problemText: patch.problemText } : {}),
+      ...(patch.problemImages !== undefined ? { problemImages: patch.problemImages } : {}),
+      ...(patch.strokes !== undefined ? { strokes: patch.strokes } : {}),
+      ...(patch.stamps !== undefined ? { stamps: patch.stamps } : {}),
+      ...(patch.pinnedCards !== undefined ? { pinnedCards: patch.pinnedCards } : {}),
+      ...(patch.canvasImages !== undefined ? { canvasImages: patch.canvasImages } : {}),
+      ...(patch.activeDraftVersion !== undefined ? { activeDraftVersion: patch.activeDraftVersion } : {}),
+      ...(patch.draftVersionCount !== undefined ? { draftVersionCount: patch.draftVersionCount } : {}),
+      ...(patch.mastery !== undefined ? { mastery: patch.mastery } : {}),
+      ...(patch.review !== undefined ? { review: patch.review } : {})
+    }
+
+    // 纯落笔动作跳过 mirror 和 INDEX.md 重写，消灭 O(n) I/O 卡顿
+    return this.saveRecord(merged, {
+      skipMirror: !metaChanged && patch.problemText === undefined,
+      skipIndexMd: !metaChanged
+    })
   }
 
   patchRecord(
@@ -239,40 +455,29 @@ export class VaultStore {
   deleteRecord(id: string): boolean {
     const p = this.recordPath(id)
     if (!fs.existsSync(p)) return false
+    const existing = this.getRecord(id)
+    const assetsToMaybeDelete = existing ? this.collectRecordAssetNames(existing) : new Set<string>()
+
     fs.unlinkSync(p)
     const md = this.noteMdPath(id)
     if (fs.existsSync(md)) fs.unlinkSync(md)
     delete this.vectorIndex.entries[id]
+    this.summaryCache.delete(id)
+    this.docTextCache.delete(id)
     this.persistVectors()
-    this.writeVaultIndexMd()
+    this.scheduleVaultIndexMd()
+    this.garbageCollectAssets(assetsToMaybeDelete, id)
     return true
   }
 
   listRecords(subject?: SubjectId): StudyRecordSummary[] {
-    if (!fs.existsSync(this.recordsDir)) return []
-    const files = fs.readdirSync(this.recordsDir).filter((f) => f.endsWith('.json'))
     const list: StudyRecordSummary[] = []
-    for (const file of files) {
-      try {
-        const rec = JSON.parse(fs.readFileSync(path.join(this.recordsDir, file), 'utf8')) as StudyRecord
-        if (subject && rec.subject !== subject) continue
-        list.push({
-          id: rec.id,
-          title: rec.title,
-          subject: rec.subject,
-          tags: rec.tags || [],
-          pitfalls: rec.pitfalls || [],
-          summary: rec.summary || '',
-          mastery: rec.mastery || 'unseen',
-          dueAt: rec.review?.dueAt ?? rec.createdAt,
-          updatedAt: rec.updatedAt,
-          createdAt: rec.createdAt,
-          messageCount: rec.messages?.length ?? 0,
-          hasEmbedding: Boolean(this.vectorIndex.entries[rec.id])
-        })
-      } catch {
-        // skip corrupted record
-      }
+    for (const item of this.summaryCache.values()) {
+      if (subject && item.subject !== subject) continue
+      list.push({
+        ...item,
+        hasEmbedding: Boolean(this.vectorIndex.entries[item.id])
+      })
     }
     return list.sort((a, b) => b.updatedAt - a.updatedAt)
   }
@@ -302,8 +507,16 @@ export class VaultStore {
       ...(rec.messages.slice(-6).map((m) => `- **${m.role === 'user' ? '学生' : '导师'}**: ${m.content.slice(0, 320).replace(/\r?\n/g, ' ')}`))
     ]
     this.selfWritingNotes.add(rec.id)
-    fs.writeFileSync(mdPath, lines.join('\n'), 'utf8')
+    atomicWriteFileSync(mdPath, lines.join('\n'))
     setTimeout(() => this.selfWritingNotes.delete(rec.id), 400)
+  }
+
+  private scheduleVaultIndexMd(): void {
+    if (this.indexMdTimer) clearTimeout(this.indexMdTimer)
+    this.indexMdTimer = setTimeout(() => {
+      this.indexMdTimer = null
+      this.writeVaultIndexMd()
+    }, 300)
   }
 
   private writeVaultIndexMd(): void {
@@ -320,12 +533,9 @@ export class VaultStore {
           `| \`${r.id}\` | ${r.subject} | ${r.title.replace(/\|/g, '/')} | ${r.mastery} | ${r.tags.join(', ')} | ${r.pitfalls.join('；')} |`
       )
     ]
-    fs.writeFileSync(this.indexMdPath, lines.join('\n'), 'utf8')
+    atomicWriteFileSync(this.indexMdPath, lines.join('\n'))
   }
 
-  /**
-   * 监听 notes/*.md，当 ACP Agent 直接编辑笔记文件时自动回写 StudyRecord JSON
-   */
   startNoteMirrorWatcher(onExternalChange: (recordId: string) => void): void {
     this.onExternalChange = onExternalChange
     if (this.notesWatcher) return
@@ -336,12 +546,17 @@ export class VaultStore {
         if (this.selfWritingNotes.has(id)) return
         setTimeout(() => this.syncFromMirrorFile(id), 180)
       })
-    } catch {
-      // fs.watch 在部分虚拟文件系统不可用时静默降级
+    } catch (err) {
+      logger.warn('VaultStore', 'fs.watch 不可用，降级为按需同步', err)
     }
   }
 
   stopWatcher(): void {
+    if (this.indexMdTimer) {
+      clearTimeout(this.indexMdTimer)
+      this.indexMdTimer = null
+      this.writeVaultIndexMd()
+    }
     this.notesWatcher?.close()
     this.notesWatcher = null
   }
@@ -389,12 +604,12 @@ export class VaultStore {
     }
 
     const updated = this.saveRecord({ ...existing, ...patch }, { skipMirror: true })
-    this.writeVaultIndexMd()
+    this.scheduleVaultIndexMd()
     this.onExternalChange?.(updated.id)
     return true
   }
 
-  // ==================== 向量模型 API 与本地余弦检索 ====================
+  // ==================== 向量模型 API 与本地余弦检索（内存零磁盘读） ====================
 
   private loadVectors(): void {
     if (!fs.existsSync(this.vectorsPath)) return
@@ -403,13 +618,14 @@ export class VaultStore {
       if (parsed && parsed.entries) {
         this.vectorIndex = parsed
       }
-    } catch {
+    } catch (err) {
+      backupCorruptFile(this.vectorsPath, 'VaultStore.loadVectors', err)
       this.vectorIndex = { version: 1, entries: {} }
     }
   }
 
   private persistVectors(): void {
-    fs.writeFileSync(this.vectorsPath, JSON.stringify(this.vectorIndex), 'utf8')
+    atomicWriteFileSync(this.vectorsPath, JSON.stringify(this.vectorIndex))
   }
 
   buildRecordDocumentText(rec: StudyRecord): string {
@@ -516,9 +732,9 @@ export class VaultStore {
       updatedAt: Date.now()
     }
     this.persistVectors()
-    // 更新记录上的 embedding 时间戳（不触发冗余 mirror 重写）
     rec.embeddingUpdatedAt = Date.now()
-    fs.writeFileSync(this.recordPath(rec.id), JSON.stringify(rec, null, 2), 'utf8')
+    atomicWriteFileSync(this.recordPath(rec.id), JSON.stringify(rec, null, 2))
+    this.updateCachesForRecord(rec)
     return true
   }
 
@@ -555,18 +771,18 @@ export class VaultStore {
       try {
         const res = await this.fetchEmbeddingVector(q, settings)
         queryVector = res.vector
-      } catch {
+      } catch (err) {
+        logger.warn('VaultStore', '查询向量化失败，降级为词法检索', err)
         queryVector = null
       }
     }
 
     const hits: VectorSearchHit[] = []
     for (const sum of allSummaries) {
-      const rec = this.getRecord(sum.id)
-      if (!rec) continue
-      const docText = this.buildRecordDocumentText(rec)
+      // 直接从内存 docTextCache 读取，避免 O(n) 次同步磁盘 I/O
+      const docText = this.docTextCache.get(sum.id) || `${sum.title}\n${sum.summary}\n${sum.pitfalls.join(' ')}`
       const lexScore = lexicalSimilarity(q, docText)
-      const vecEntry = this.vectorIndex.entries[rec.id]
+      const vecEntry = this.vectorIndex.entries[sum.id]
 
       let score = lexScore
       let method: 'vector' | 'hybrid_lexical' = 'hybrid_lexical'
@@ -579,15 +795,15 @@ export class VaultStore {
 
       if (score > 0.05) {
         hits.push({
-          recordId: rec.id,
-          title: rec.title,
-          subject: rec.subject,
+          recordId: sum.id,
+          title: sum.title,
+          subject: sum.subject,
           score,
           method,
-          snippet: (rec.summary || rec.problemText || rec.pitfalls.join('；') || rec.title).slice(0, 220),
-          pitfalls: rec.pitfalls,
-          tags: rec.tags,
-          updatedAt: rec.updatedAt
+          snippet: (vecEntry?.preview || sum.summary || sum.pitfalls.join('；') || sum.title).slice(0, 220),
+          pitfalls: sum.pitfalls,
+          tags: sum.tags,
+          updatedAt: sum.updatedAt
         })
       }
     }
@@ -605,13 +821,14 @@ export class VaultStore {
     try {
       const parsed = JSON.parse(fs.readFileSync(this.galleryPath, 'utf8'))
       this.galleryItems = Array.isArray(parsed) ? parsed : []
-    } catch {
+    } catch (err) {
+      backupCorruptFile(this.galleryPath, 'VaultStore.loadGallery', err)
       this.galleryItems = []
     }
   }
 
   private persistGallery(): void {
-    fs.writeFileSync(this.galleryPath, JSON.stringify(this.galleryItems, null, 2), 'utf8')
+    atomicWriteFileSync(this.galleryPath, JSON.stringify(this.galleryItems, null, 2))
   }
 
   listGallery(subject: SubjectId): GalleryItem[] {
@@ -647,8 +864,8 @@ export class VaultStore {
     try {
       const p = this.getAssetPath(removed.assetName)
       if (fs.existsSync(p)) fs.unlinkSync(p)
-    } catch {
-      // ignore
+    } catch (err) {
+      logger.warn('VaultStore', `删除图库文件失败: ${removed.assetName}`, err)
     }
     return true
   }

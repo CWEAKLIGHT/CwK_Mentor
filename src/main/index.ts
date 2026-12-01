@@ -1,10 +1,12 @@
 import { app, BrowserWindow, clipboard, globalShortcut, ipcMain, nativeImage, safeStorage, shell } from 'electron'
+import fs from 'fs'
 import path from 'path'
 import type { AppSettings, MasteryLevel, SendMentorPayload, StudyRecord, SubjectId } from '../shared/types'
-import { VaultStore, type SecretCodec } from './vault/vaultStore'
+import { VaultStore, type CanvasStatePatch, type SecretCodec } from './vault/vaultStore'
 import { MentorService } from './ai/mentorService'
 import { captureScreenRegion } from './capture'
 import { FloatingOverlayManager } from './overlayManager'
+import { logger } from './logger'
 
 let mainWindow: BrowserWindow | null = null
 let vault: VaultStore
@@ -12,6 +14,7 @@ let mentor: MentorService
 let overlay: FloatingOverlayManager
 let registeredShortcut: string | null = null
 let registeredFloatShortcut: string | null = null
+let isQuittingAfterFlush = false
 
 const electronSecretCodec: SecretCodec = {
   encrypt(plain: string): string {
@@ -21,22 +24,54 @@ const electronSecretCodec: SecretCodec = {
       if (safeStorage.isEncryptionAvailable()) {
         return 'enc:' + safeStorage.encryptString(plain).toString('base64')
       }
-    } catch {
-      // fallback
+      logger.warn('safeStorage', '系统加密不可用，API Key 以原样保存')
+    } catch (err) {
+      logger.error('safeStorage', '加密 API Key 失败', err)
     }
     return plain
   },
-  decrypt(stored: string): string {
-    if (!stored) return ''
-    if (!stored.startsWith('enc:')) return stored
+  decrypt(stored: string): { value: string; failed?: boolean } {
+    if (!stored) return { value: '' }
+    if (!stored.startsWith('enc:')) return { value: stored }
     try {
       if (safeStorage.isEncryptionAvailable()) {
-        return safeStorage.decryptString(Buffer.from(stored.slice(4), 'base64'))
+        return { value: safeStorage.decryptString(Buffer.from(stored.slice(4), 'base64')) }
       }
-    } catch {
-      return ''
+      return { value: '', failed: true }
+    } catch (err) {
+      logger.error('safeStorage', '解密 API Key 失败', err)
+      return { value: '', failed: true }
     }
-    return ''
+  }
+}
+
+function resolveAppIconPath(): string | undefined {
+  const candidates = [
+    path.join(app.getAppPath(), 'build', 'icon.png'),
+    path.join(process.resourcesPath || '', 'build', 'icon.png'),
+    path.join(__dirname, '../../build/icon.png')
+  ]
+  return candidates.find((p) => fs.existsSync(p))
+}
+
+function resolveVaultRoot(): string {
+  // 支持真便携模式：若便携 EXE 同目录存在 CwK_Mentor_Vault 或 portable.flag，则数据跟随 EXE 目录
+  const portableDir = process.env.PORTABLE_EXECUTABLE_DIR
+  if (portableDir) {
+    const sideVault = path.join(portableDir, 'CwK_Mentor_Vault')
+    const flagFile = path.join(portableDir, 'portable.flag')
+    if (fs.existsSync(sideVault) || fs.existsSync(flagFile)) {
+      return sideVault
+    }
+  }
+  return path.join(app.getPath('userData'), 'CwK_Mentor_Vault')
+}
+
+function notifyShortcutConflict(label: string, accel: string): void {
+  const msg = `全局快捷键「${accel}」（${label}）注册失败，可能已被 QQ/微信/输入法占用，请在设置中修改`
+  logger.warn('shortcut', msg)
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('cwk:shortcut-warning', msg)
   }
 }
 
@@ -59,8 +94,11 @@ function registerCaptureShortcut(shortcut: string): boolean {
       }
     })
     if (ok) registeredShortcut = accel
+    else notifyShortcutConflict('区域截屏', accel)
     return ok
-  } catch {
+  } catch (err) {
+    logger.warn('shortcut', `注册截屏快捷键异常: ${accel}`, err)
+    notifyShortcutConflict('区域截屏', accel)
     return false
   }
 }
@@ -81,19 +119,24 @@ function registerFloatBallShortcut(shortcut: string): boolean {
       overlay?.toggleFloatingMode()
     })
     if (ok) registeredFloatShortcut = accel
+    else notifyShortcutConflict('悬浮球切换', accel)
     return ok
-  } catch {
+  } catch (err) {
+    logger.warn('shortcut', `注册悬浮球快捷键异常: ${accel}`, err)
+    notifyShortcutConflict('悬浮球切换', accel)
     return false
   }
 }
 
 function createWindow(): void {
+  const iconPath = resolveAppIconPath()
   mainWindow = new BrowserWindow({
     width: 1380,
     height: 880,
     minWidth: 960,
     minHeight: 640,
     title: 'CwK_Mentor',
+    icon: iconPath,
     backgroundColor: '#f8f6f1',
     titleBarStyle: 'hidden',
     titleBarOverlay: {
@@ -106,6 +149,63 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false
+    }
+  })
+
+  // 禁止 Chromium 整页缩放，确保 Ctrl+滚轮 100% 只缩放画布
+  mainWindow.webContents.on('did-finish-load', () => {
+    void mainWindow?.webContents.setVisualZoomLevelLimits(1, 1)
+  })
+
+  // 安全拦截：绝不允许点击 AI 回答中的链接把本地应用窗口导航走
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const devUrl = process.env.ELECTRON_RENDERER_URL
+    if (devUrl && targetUrl.startsWith(devUrl)) return
+    if (targetUrl.startsWith('file://')) return
+    event.preventDefault()
+    if (/^https?:\/\//i.test(targetUrl)) {
+      void shell.openExternal(targetUrl)
+    }
+  })
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url)
+    }
+    return { action: 'deny' }
+  })
+
+  // 关闭前先通知渲染进程同步 flush 未落盘的防抖画布笔迹（P0-3）
+  mainWindow.on('close', (event) => {
+    if (isQuittingAfterFlush) return
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    event.preventDefault()
+    isQuittingAfterFlush = true
+
+    const finishClose = () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.destroy()
+      }
+    }
+
+    const timer = setTimeout(() => {
+      logger.warn('main', '关闭前 flush 超时，直接关闭窗口')
+      ipcMain.removeListener('cwk:flush-done', onFlushDone)
+      finishClose()
+    }, 800)
+
+    const onFlushDone = () => {
+      clearTimeout(timer)
+      finishClose()
+    }
+
+    ipcMain.once('cwk:flush-done', onFlushDone)
+    try {
+      mainWindow.webContents.send('cwk:flush-before-quit')
+    } catch {
+      clearTimeout(timer)
+      ipcMain.removeListener('cwk:flush-done', onFlushDone)
+      finishClose()
     }
   })
 
@@ -144,6 +244,7 @@ function registerIpcHandlers(): void {
     vault.addGalleryItem(subject, dataUrl, caption)
   )
   ipcMain.handle('cwk:delete-gallery', (_e, id: string) => vault.deleteGalleryItem(id))
+
   ipcMain.handle('cwk:set-always-on-top', (_e, flag: boolean) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.setAlwaysOnTop(flag, 'floating')
@@ -158,9 +259,7 @@ function registerIpcHandlers(): void {
   })
 
   // ---- 截屏与剪贴板 ----
-  ipcMain.handle('cwk:trigger-capture', async () => {
-    return captureScreenRegion(mainWindow)
-  })
+  ipcMain.handle('cwk:trigger-capture', async () => captureScreenRegion(mainWindow))
   ipcMain.handle('cwk:copy-image-dataurl', (_e, dataUrl: string) => {
     const img = nativeImage.createFromDataURL(dataUrl)
     clipboard.writeImage(img)
@@ -180,16 +279,16 @@ function registerIpcHandlers(): void {
     return vault.readAssetAsDataUrl(assetName)
   })
 
-  // ---- 学习记录自动持久化 ----
+  // ---- 学习记录自动持久化（支持正交画布增量保存防覆盖） ----
   ipcMain.handle('cwk:list-records', (_e, subject?: SubjectId) => vault.listRecords(subject))
   ipcMain.handle('cwk:get-record', (_e, id: string) => vault.getRecord(id))
   ipcMain.handle('cwk:create-record', (_e, subject?: SubjectId, title?: string) => {
     return vault.createRecord(subject || 'circuits', title)
   })
-  ipcMain.handle('cwk:save-record', (_e, record: StudyRecord) => {
-    const saved = vault.saveRecord(record)
-    return saved
-  })
+  ipcMain.handle('cwk:save-record', (_e, record: StudyRecord) => vault.saveRecord(record))
+  ipcMain.handle('cwk:save-canvas-state', (_e, id: string, patch: CanvasStatePatch) =>
+    vault.saveCanvasState(id, patch)
+  )
   ipcMain.handle(
     'cwk:patch-record',
     (
@@ -207,7 +306,7 @@ function registerIpcHandlers(): void {
     ) => {
       const updated = vault.patchRecord(id, patch)
       if (updated) {
-        void vault.indexRecordEmbedding(id).catch(() => {})
+        void vault.indexRecordEmbedding(id).catch((err) => logger.warn('vault', '向量更新失败', err))
       }
       return updated
     }
@@ -247,13 +346,22 @@ function registerIpcHandlers(): void {
   })
 }
 
+process.on('uncaughtException', (err) => {
+  logger.error('process', 'uncaughtException', err)
+})
+process.on('unhandledRejection', (reason) => {
+  logger.error('process', 'unhandledRejection', reason)
+})
+
 app.whenReady().then(() => {
-  const vaultRoot = path.join(app.getPath('userData'), 'CwK_Mentor_Vault')
+  logger.init(path.join(app.getPath('userData'), 'logs'))
+  logger.info('app', 'CwK_Mentor 启动')
+
+  const vaultRoot = resolveVaultRoot()
   vault = new VaultStore(vaultRoot, electronSecretCodec)
   mentor = new MentorService(vault)
   overlay = new FloatingOverlayManager(vault, () => mainWindow)
 
-  // 当 ACP Agent 直接修改 vault/notes/*.md 时，自动同步并通知前端刷新
   vault.startNoteMirrorWatcher((recordId) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('cwk:record-external-updated', recordId)
@@ -263,9 +371,12 @@ app.whenReady().then(() => {
   registerIpcHandlers()
   createWindow()
 
-  const settings = vault.getSettings()
-  registerCaptureShortcut(settings.canvas.captureShortcut)
-  registerFloatBallShortcut(settings.canvas.floatBallShortcut || 'Alt+M')
+  // 等前端首屏加载后再注册快捷键，以便冲突告警能即时送达 toast
+  mainWindow?.webContents.once('did-finish-load', () => {
+    const settings = vault.getSettings()
+    registerCaptureShortcut(settings.canvas.captureShortcut)
+    registerFloatBallShortcut(settings.canvas.floatBallShortcut || 'Alt+M')
+  })
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
@@ -277,6 +388,7 @@ app.on('will-quit', () => {
   overlay?.destroyAll()
   vault?.stopWatcher()
   void mentor?.disconnectAcp()
+  logger.info('app', 'CwK_Mentor 退出')
 })
 
 app.on('window-all-closed', () => {

@@ -14,7 +14,120 @@ import type {
   VectorSearchHit
 } from '../../shared/types'
 import type { VaultStore } from '../vault/vaultStore'
+import { logger } from '../logger'
 import { buildSystemPrompt } from './prompts'
+
+/**
+ * 评估 ACP 权限请求是否安全：
+ * 仅自动批准明确属于读取或编辑 vault 内部路径的请求；
+ * 凡涉及 shell/命令执行、删除或外部路径，一律拒绝。
+ */
+export function evaluateAcpPermissionRequest(
+  params: Record<string, any>,
+  vaultRootDir: string
+): { allow: boolean; reason: string } {
+  const toolCall = params?.toolCall || {}
+  const kind = String(toolCall.kind || params?.kind || '').toLowerCase()
+  const title = String(toolCall.title || params?.title || '').toLowerCase()
+
+  // 1. 一律拒绝任何命令执行 / 终端 / 删除 / 网络类危险权限
+  if (
+    /exec|shell|terminal|bash|cmd|powershell|run_command|delete|remove|fetch|http/.test(kind) ||
+    /exec|shell|terminal|bash|powershell|rm |del |command/.test(title)
+  ) {
+    return { allow: false, reason: `拒绝高危工具权限: ${kind || title}` }
+  }
+
+  // 2. 校验请求涉及的所有文件路径必须严格位于 vaultRootDir 内
+  const root = path.resolve(vaultRootDir)
+  const isInside = (p: string): boolean => {
+    const resolved = path.resolve(p)
+    return resolved === root || resolved.startsWith(root + path.sep)
+  }
+
+  const candidatePaths: string[] = []
+  if (Array.isArray(toolCall.locations)) {
+    for (const loc of toolCall.locations) {
+      if (loc && typeof loc.path === 'string' && loc.path.trim()) {
+        candidatePaths.push(loc.path.trim())
+      }
+    }
+  }
+  const rawInput = toolCall.rawInput || params?.rawInput
+  if (rawInput && typeof rawInput === 'object') {
+    for (const key of ['path', 'filePath', 'file_path', 'target', 'cwd']) {
+      if (typeof rawInput[key] === 'string' && rawInput[key].trim()) {
+        candidatePaths.push(rawInput[key].trim())
+      }
+    }
+  }
+
+  if (candidatePaths.length === 0) {
+    // 没提供路径时，仅允许明确声明为纯只读(read/search/think)且无写意图的请求
+    if (kind === 'read' || kind === 'search' || kind === 'think') {
+      return { allow: true, reason: `允许只读工具: ${kind}` }
+    }
+    return { allow: false, reason: `未声明安全路径且非只读权限: ${kind || title || 'unknown'}` }
+  }
+
+  for (const p of candidatePaths) {
+    if (!isInside(p)) {
+      return { allow: false, reason: `路径越界，拒绝访问记忆库外路径: ${p}` }
+    }
+  }
+
+  if (kind === 'read' || kind === 'edit' || kind === 'write' || kind === 'search' || kind === '') {
+    return { allow: true, reason: '允许访问记忆库内部路径' }
+  }
+  return { allow: false, reason: `未知工具类型默认拒绝: ${kind}` }
+}
+
+/**
+ * Windows 下安全解析命令路径，避免无差别 shell: true 带来命令注入风险
+ */
+function resolveSpawnSpec(
+  command: string,
+  args: string[]
+): { file: string; args: string[]; shell: boolean } {
+  const trimmed = command.trim()
+  if (process.platform !== 'win32') {
+    return { file: trimmed, args, shell: false }
+  }
+
+  // 检查是否已经带路径且存在
+  if (trimmed.includes(path.sep) || trimmed.includes('/')) {
+    const ext = path.extname(trimmed).toLowerCase()
+    if (ext === '.cmd' || ext === '.bat') {
+      return { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', trimmed, ...args], shell: false }
+    }
+    return { file: trimmed, args, shell: false }
+  }
+
+  // 在 PATH 中查找真实可执行文件（优先 .exe，再 .cmd / .bat）
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean)
+  const hasExt = Boolean(path.extname(trimmed))
+  const exts = hasExt ? [''] : ['.exe', '.cmd', '.bat']
+
+  for (const dir of pathDirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, trimmed + ext)
+      if (fs.existsSync(candidate)) {
+        const low = candidate.toLowerCase()
+        if (low.endsWith('.cmd') || low.endsWith('.bat')) {
+          return {
+            file: process.env.ComSpec || 'cmd.exe',
+            args: ['/d', '/s', '/c', candidate, ...args],
+            shell: false
+          }
+        }
+        return { file: candidate, args, shell: false }
+      }
+    }
+  }
+
+  // 未找到精确文件时仍保持 shell: false，避免 shell 元字符注入
+  return { file: trimmed, args, shell: false }
+}
 
 interface JsonRpcPending {
   resolve: (value: any) => void
@@ -95,12 +208,13 @@ export class AcpClientManager {
       env.https_proxy = proxy.url.trim()
     }
 
-    const isWin = process.platform === 'win32'
-    const child = spawn(profile.command.trim(), profile.args || [], {
+    const spec = resolveSpawnSpec(profile.command.trim(), profile.args || [])
+    const child = spawn(spec.file, spec.args, {
       cwd: workDir,
       env: env as NodeJS.ProcessEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
-      shell: isWin && !profile.command.includes(path.sep)
+      shell: spec.shell,
+      windowsHide: true
     })
 
     this.proc = child
@@ -283,16 +397,29 @@ export class AcpClientManager {
       }
 
       if (method === 'session/request_permission') {
-        // 自动允许读取/修改 vault 内的学习记录，拒绝危险外部权限
+        const verdict = evaluateAcpPermissionRequest(params, this.vault.rootDir)
         const options = Array.isArray(params.options) ? params.options : []
-        const allowOpt = options.find((o: any) => o.kind === 'allow_once' || o.kind === 'allow_always') || options[0]
-        this.sendRaw({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            outcome: allowOpt ? { outcome: 'selected', optionId: allowOpt.optionId } : { outcome: 'cancelled' }
-          }
-        })
+        if (verdict.allow) {
+          const allowOpt = options.find((o: any) => o.kind === 'allow_once' || o.kind === 'allow_always')
+          logger.info('AcpEngine', `权限已放行: ${verdict.reason}`)
+          this.sendRaw({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              outcome: allowOpt ? { outcome: 'selected', optionId: allowOpt.optionId } : { outcome: 'cancelled' }
+            }
+          })
+        } else {
+          const rejectOpt = options.find((o: any) => o.kind === 'reject_once' || o.kind === 'reject_always')
+          logger.warn('AcpEngine', `安全拦截 ACP 权限请求: ${verdict.reason}`)
+          this.sendRaw({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              outcome: rejectOpt ? { outcome: 'selected', optionId: rejectOpt.optionId } : { outcome: 'cancelled' }
+            }
+          })
+        }
         return
       }
 

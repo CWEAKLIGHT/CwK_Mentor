@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
+import type { CanvasStatePatch } from '../main/vault/vaultStore'
 import type {
   AcpConnectionStatus,
   AppSettings,
@@ -39,6 +40,10 @@ export interface CwkApiBridge {
   getRecord(id: string): Promise<StudyRecord | null>
   createRecord(subject?: SubjectId, title?: string): Promise<StudyRecord>
   saveRecord(record: StudyRecord): Promise<StudyRecord>
+  saveCanvasState(id: string, patch: CanvasStatePatch): Promise<StudyRecord | null>
+  onFlushBeforeQuit(cb: () => void): () => void
+  notifyFlushDone(): void
+  onShortcutWarning(cb: (msg: string) => void): () => void
   patchRecord(
     id: string,
     patch: Partial<{
@@ -106,6 +111,18 @@ const api: CwkApiBridge = {
   getRecord: (id) => ipcRenderer.invoke('cwk:get-record', id),
   createRecord: (subj, title) => ipcRenderer.invoke('cwk:create-record', subj, title),
   saveRecord: (rec) => ipcRenderer.invoke('cwk:save-record', rec),
+  saveCanvasState: (id, patch) => ipcRenderer.invoke('cwk:save-canvas-state', id, patch),
+  onFlushBeforeQuit: (cb) => {
+    const h = () => cb()
+    ipcRenderer.on('cwk:flush-before-quit', h)
+    return () => ipcRenderer.removeListener('cwk:flush-before-quit', h)
+  },
+  notifyFlushDone: () => ipcRenderer.send('cwk:flush-done'),
+  onShortcutWarning: (cb) => {
+    const h = (_e: Electron.IpcRendererEvent, msg: string) => cb(msg)
+    ipcRenderer.on('cwk:shortcut-warning', h)
+    return () => ipcRenderer.removeListener('cwk:shortcut-warning', h)
+  },
   patchRecord: (id, patch) => ipcRenderer.invoke('cwk:patch-record', id, patch),
   deleteRecord: (id) => ipcRenderer.invoke('cwk:delete-record', id),
   onRecordExternalUpdated: (cb) => {

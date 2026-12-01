@@ -1,7 +1,9 @@
 import { BrowserWindow, desktopCapturer, ipcMain, screen } from 'electron'
+import path from 'path'
+import { logger } from './logger'
 
 /**
- * 原生全局框选截屏：捕获当前鼠标所在显示器高清底图，展示透明选区蒙版，返回裁剪后的 PNG DataURL
+ * 原生全局框选截屏：contextIsolation=true + nodeIntegration=false 安全隔离
  */
 export async function captureScreenRegion(parentWindow: BrowserWindow | null): Promise<string | null> {
   const cursor = screen.getCursorScreenPoint()
@@ -15,7 +17,6 @@ export async function captureScreenRegion(parentWindow: BrowserWindow | null): P
     parentWindow.setOpacity(0)
   }
 
-  // 给 DWM 一帧时间隐藏主窗，确保截不到软件自身
   await new Promise((r) => setTimeout(r, 90))
 
   let screenshotDataUrl: string | null = null
@@ -24,13 +25,12 @@ export async function captureScreenRegion(parentWindow: BrowserWindow | null): P
       types: ['screen'],
       thumbnailSize: { width, height }
     })
-    const matched =
-      sources.find((s) => s.display_id === String(display.id)) ||
-      sources[0]
-    if (!matched) {
-      return null
-    }
+    const matched = sources.find((s) => s.display_id === String(display.id)) || sources[0]
+    if (!matched) return null
     screenshotDataUrl = matched.thumbnail.toDataURL()
+  } catch (err) {
+    logger.error('capture', '抓取屏幕快照失败', err)
+    return null
   } finally {
     if (wasVisible && parentWindow && !parentWindow.isDestroyed()) {
       parentWindow.setOpacity(1)
@@ -54,8 +54,10 @@ export async function captureScreenRegion(parentWindow: BrowserWindow | null): P
       fullscreenable: false,
       enableLargerThanScreen: true,
       webPreferences: {
-        nodeIntegration: true,
-        contextIsolation: false
+        preload: path.join(__dirname, '../preload/overlay.js'),
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: false
       }
     })
 
@@ -75,10 +77,7 @@ export async function captureScreenRegion(parentWindow: BrowserWindow | null): P
       resolve(result)
     }
 
-    const onDone = (_ev: Electron.IpcMainEvent, dataUrl: string | null) => {
-      finish(dataUrl)
-    }
-
+    const onDone = (_ev: Electron.IpcMainEvent, dataUrl: string | null) => finish(dataUrl)
     ipcMain.once('cwk:capture-done', onDone)
     overlay.on('closed', () => finish(null))
 
@@ -101,7 +100,7 @@ export async function captureScreenRegion(parentWindow: BrowserWindow | null): P
   <canvas id="c"></canvas>
   <div class="hint">拖拽框选题目区域 · 松手即入画板 · Esc 或右键取消</div>
   <script>
-    const { ipcRenderer } = require('electron');
+    const bridge = window.cwkOverlay;
     const canvas = document.getElementById('c');
     const ctx = canvas.getContext('2d');
     const dpr = window.devicePixelRatio || 1;
@@ -135,13 +134,14 @@ export async function captureScreenRegion(parentWindow: BrowserWindow | null): P
       }
     }
 
-    ipcRenderer.on('cwk:capture-init', (_e, src) => {
+    bridge.onCaptureInit((src) => {
       img.onload = render;
+      img.onerror = () => bridge.sendCaptureDone(null);
       img.src = src;
     });
 
     window.addEventListener('mousedown', (e) => {
-      if (e.button === 2) { ipcRenderer.send('cwk:capture-done', null); return; }
+      if (e.button === 2) { bridge.sendCaptureDone(null); return; }
       dragging = true;
       sx = cx = e.clientX;
       sy = cy = e.clientY;
@@ -160,7 +160,7 @@ export async function captureScreenRegion(parentWindow: BrowserWindow | null): P
       const w = Math.abs(cx - sx) * dpr;
       const h = Math.abs(cy - sy) * dpr;
       if (w < 12 || h < 12) {
-        ipcRenderer.send('cwk:capture-done', null);
+        bridge.sendCaptureDone(null);
         return;
       }
       const scaleX = img.naturalWidth / canvas.width;
@@ -173,14 +173,14 @@ export async function captureScreenRegion(parentWindow: BrowserWindow | null): P
         x * scaleX, y * scaleY, w * scaleX, h * scaleY,
         0, 0, out.width, out.height
       );
-      ipcRenderer.send('cwk:capture-done', out.toDataURL('image/png'));
+      bridge.sendCaptureDone(out.toDataURL('image/png'));
     });
     window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') ipcRenderer.send('cwk:capture-done', null);
+      if (e.key === 'Escape') bridge.sendCaptureDone(null);
     });
     window.addEventListener('contextmenu', (e) => {
       e.preventDefault();
-      ipcRenderer.send('cwk:capture-done', null);
+      bridge.sendCaptureDone(null);
     });
   </script>
 </body>
@@ -189,6 +189,6 @@ export async function captureScreenRegion(parentWindow: BrowserWindow | null): P
     overlay.webContents.once('did-finish-load', () => {
       overlay.webContents.send('cwk:capture-init', screenshotDataUrl)
     })
-    overlay.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
+    void overlay.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
   })
 }
