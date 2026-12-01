@@ -9,6 +9,7 @@ import type {
 } from '../../shared/types'
 import type { VaultStore } from '../vault/vaultStore'
 import { AcpClientManager } from './acpEngine'
+import { compactRecordMessages, findInvalidMessageIds } from './conversationTools'
 import { runDirectApiTurn, testDirectApiConnection } from './directApiEngine'
 
 export class MentorService {
@@ -58,6 +59,130 @@ export class MentorService {
     if (recordId) {
       void this.acp.cancelRecordSession(recordId)
     }
+  }
+
+  /**
+   * 压缩指定记录的较早对话上下文，省 Token 并更新向量索引
+   */
+  async compactConversation(
+    recordId: string
+  ): Promise<{ removedCount: number; usedAi: boolean; record: ReturnType<VaultStore['getRecord']> }> {
+    const settings = this.vault.getSettings()
+    const rec = this.vault.getRecord(recordId)
+    if (!rec) throw new Error('记录不存在')
+    const { compactedMessages, summaryText, removedCount, usedAi } = await compactRecordMessages(
+      settings,
+      rec,
+      2
+    )
+    const nextSummary = rec.summary.trim() ? rec.summary : summaryText
+    const saved = this.vault.saveRecord({
+      ...rec,
+      summary: nextSummary,
+      messages: compactedMessages
+    })
+    void this.vault.indexRecordEmbedding(recordId, true).catch(() => {})
+    return { removedCount, usedAi, record: saved }
+  }
+
+  /**
+   * 一键清理无效内容（空回复 / 报错中断 / 测试水句 / 重复孤立消息）
+   */
+  cleanupInvalidMessages(recordId: string): { removedCount: number; record: ReturnType<VaultStore['getRecord']> } {
+    const rec = this.vault.getRecord(recordId)
+    if (!rec) return { removedCount: 0, record: null }
+    const badIds = findInvalidMessageIds(rec.messages)
+    if (badIds.length === 0) return { removedCount: 0, record: rec }
+    const saved = this.vault.deleteRecordMessages(recordId, badIds)
+    void this.vault.indexRecordEmbedding(recordId, true).catch(() => {})
+    return { removedCount: badIds.length, record: saved }
+  }
+
+  /**
+   * 单句话重新生成：定位指定 AI 回复（或用户提问），删掉目标 AI 回复并用该轮原提问+原附图重新生成
+   */
+  async regenerateMessage(
+    params: { requestId: string; recordId: string; targetMessageId: string },
+    emit: (event: MentorStreamEvent) => void
+  ): Promise<void> {
+    const rec = this.vault.getRecord(params.recordId)
+    if (!rec) {
+      emit({
+        requestId: params.requestId,
+        recordId: params.recordId,
+        type: 'error',
+        error: '当前记录不存在'
+      })
+      return
+    }
+
+    const idx = rec.messages.findIndex((m) => m.id === params.targetMessageId)
+    if (idx < 0) {
+      emit({
+        requestId: params.requestId,
+        recordId: params.recordId,
+        type: 'error',
+        error: '未找到要重新生成的消息'
+      })
+      return
+    }
+
+    const target = rec.messages[idx]
+    let promptMsgIdx = idx
+    if (target.role === 'assistant') {
+      // 向上找触发这条 AI 回复的最近一条用户消息
+      promptMsgIdx = -1
+      for (let i = idx - 1; i >= 0; i--) {
+        if (rec.messages[i].role === 'user') {
+          promptMsgIdx = i
+          break
+        }
+      }
+      if (promptMsgIdx < 0) {
+        emit({
+          requestId: params.requestId,
+          recordId: params.recordId,
+          type: 'error',
+          error: '该条回复前没有对应的用户提问，无法重新生成'
+        })
+        return
+      }
+    } else if (target.role !== 'user') {
+      emit({
+        requestId: params.requestId,
+        recordId: params.recordId,
+        type: 'error',
+        error: '摘要消息不支持重新生成'
+      })
+      return
+    }
+
+    const promptMsg = rec.messages[promptMsgIdx]
+    // 截断到该条用户消息之前（由 sendMessage 重新写入该提问并流式生成新回答）
+    const priorMessages = rec.messages.slice(0, promptMsgIdx)
+    const imagesBase64: Array<{ dataUrl: string; label: string }> = []
+    for (const imgName of promptMsg.images || []) {
+      const dataUrl = imgName.startsWith('data:')
+        ? imgName
+        : this.vault.readAssetAsDataUrl(imgName)
+      if (dataUrl) imagesBase64.push({ dataUrl, label: '原提问附图' })
+    }
+
+    this.vault.saveRecord({
+      ...rec,
+      messages: priorMessages
+    })
+
+    await this.sendMessage(
+      {
+        requestId: params.requestId,
+        recordId: params.recordId,
+        mode: promptMsg.mode || 'chat',
+        userText: promptMsg.content,
+        imagesBase64: imagesBase64.length > 0 ? imagesBase64 : undefined
+      },
+      emit
+    )
   }
 
   async sendMessage(

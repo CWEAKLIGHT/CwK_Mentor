@@ -149,6 +149,11 @@ interface AppState {
   setPendingDraftImage(img: { dataUrl: string; label: string } | null): void
   sendMentor(mode: MentorActionMode, userText: string, extraImages?: Array<{ dataUrl: string; label: string }>): Promise<void>
   stopMentor(): Promise<void>
+  compactCurrentConversation(): Promise<void>
+  cleanupInvalidMessages(): Promise<void>
+  deleteMessages(messageIds: string[]): Promise<void>
+  clearCurrentConversation(): Promise<void>
+  regenerateMessage(targetMessageId: string): Promise<void>
   handleStreamEvent(ev: MentorStreamEvent): void
 }
 
@@ -828,6 +833,90 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!reqId) return
     await window.cwk.stopMentorMessage(reqId, recId)
     set({ streamingRequestId: null })
+  },
+
+  compactCurrentConversation: async () => {
+    const rec = get().activeRecord
+    if (!rec) return
+    if (get().streamingRequestId) {
+      get().showToast('请等待当前回复结束后再压缩对话')
+      return
+    }
+    try {
+      const res = await window.cwk.compactConversation(rec.id)
+      if (res.record) {
+        set({ activeRecord: res.record })
+        await get().refreshRecords()
+      }
+      get().showToast(
+        `已${res.usedAi ? '由 AI ' : '本地'}压缩 ${res.removedCount} 条历史对话，大幅节省上下文`
+      )
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : '压缩对话失败')
+    }
+  },
+
+  cleanupInvalidMessages: async () => {
+    const rec = get().activeRecord
+    if (!rec) return
+    const res = await window.cwk.cleanupInvalidMessages(rec.id)
+    if (res.removedCount === 0) {
+      get().showToast('当前对话很干净，没有检测到空回复或无效水句')
+      return
+    }
+    if (res.record) {
+      set({ activeRecord: res.record })
+      await get().refreshRecords()
+    }
+    get().showToast(`已自动清理 ${res.removedCount} 条无效对话内容`)
+  },
+
+  deleteMessages: async (messageIds) => {
+    const rec = get().activeRecord
+    if (!rec || messageIds.length === 0) return
+    const updated = await window.cwk.deleteMentorMessages(rec.id, messageIds)
+    if (updated) {
+      set({ activeRecord: updated })
+      await get().refreshRecords()
+      get().showToast(`已删除 ${messageIds.length} 条对话`)
+    }
+  },
+
+  clearCurrentConversation: async () => {
+    const rec = get().activeRecord
+    if (!rec) return
+    const updated = await window.cwk.clearMentorMessages(rec.id)
+    if (updated) {
+      set({ activeRecord: updated })
+      await get().refreshRecords()
+      get().showToast('已清空当前对话（画布草稿与题干不受影响）')
+    }
+  },
+
+  regenerateMessage: async (targetMessageId) => {
+    const rec = get().activeRecord
+    if (!rec) return
+    if (get().streamingRequestId) {
+      get().showToast('导师正在回复中，请先停止后再重新生成')
+      return
+    }
+    const requestId = `req_${Date.now().toString(36)}`
+    set({
+      mentorOpen: true,
+      streamingRequestId: requestId,
+      streamingText: '',
+      streamingThinking: '',
+      streamingTools: []
+    })
+    await window.cwk.regenerateMentorMessage({
+      requestId,
+      recordId: rec.id,
+      targetMessageId
+    })
+    const refreshed = await window.cwk.getRecord(rec.id)
+    if (refreshed && get().activeRecord?.id === rec.id) {
+      set({ activeRecord: refreshed })
+    }
   },
 
   handleStreamEvent: (ev) => {

@@ -89,6 +89,15 @@ export interface CwkApiBridge {
 
   sendMentorMessage(payload: SendMentorPayload): Promise<{ accepted: boolean }>
   stopMentorMessage(requestId: string, recordId?: string): Promise<boolean>
+  compactConversation(recordId: string): Promise<{ removedCount: number; usedAi: boolean; record: StudyRecord | null }>
+  cleanupInvalidMessages(recordId: string): Promise<{ removedCount: number; record: StudyRecord | null }>
+  deleteMentorMessages(recordId: string, messageIds: string[]): Promise<StudyRecord | null>
+  clearMentorMessages(recordId: string): Promise<StudyRecord | null>
+  regenerateMentorMessage(params: {
+    requestId: string
+    recordId: string
+    targetMessageId: string
+  }): Promise<{ accepted: boolean }>
   onMentorStream(cb: (event: MentorStreamEvent) => void): () => void
 }
 
@@ -166,6 +175,11 @@ const api: CwkApiBridge = {
 
   sendMentorMessage: (payload) => ipcRenderer.invoke('cwk:mentor-send', payload),
   stopMentorMessage: (reqId, recId) => ipcRenderer.invoke('cwk:mentor-stop', reqId, recId),
+  compactConversation: (recId) => ipcRenderer.invoke('cwk:mentor-compact', recId),
+  cleanupInvalidMessages: (recId) => ipcRenderer.invoke('cwk:mentor-cleanup-invalid', recId),
+  deleteMentorMessages: (recId, ids) => ipcRenderer.invoke('cwk:mentor-delete-messages', recId, ids),
+  clearMentorMessages: (recId) => ipcRenderer.invoke('cwk:mentor-clear-messages', recId),
+  regenerateMentorMessage: (params) => ipcRenderer.invoke('cwk:mentor-regenerate', params),
   onMentorStream: (cb) => {
     const handler = (_e: Electron.IpcRendererEvent, ev: MentorStreamEvent) => cb(ev)
     ipcRenderer.on('cwk:mentor-stream', handler)

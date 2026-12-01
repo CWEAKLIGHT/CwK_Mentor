@@ -364,6 +364,35 @@ function registerIpcHandlers(): void {
     mentor.stopRequest(requestId, recordId)
     return true
   })
+
+  // ---- 对话管理：压缩 / 单删&批删 / 清空 / 清理无效内容 / 单句重新生成 ----
+  ipcMain.handle('cwk:mentor-compact', (_e, recordId: string) =>
+    mentor.compactConversation(recordId)
+  )
+  ipcMain.handle('cwk:mentor-cleanup-invalid', (_e, recordId: string) =>
+    mentor.cleanupInvalidMessages(recordId)
+  )
+  ipcMain.handle('cwk:mentor-delete-messages', (_e, recordId: string, messageIds: string[]) => {
+    const saved = vault.deleteRecordMessages(recordId, messageIds)
+    if (saved) void vault.indexRecordEmbedding(recordId, true).catch(() => {})
+    return saved
+  })
+  ipcMain.handle('cwk:mentor-clear-messages', (_e, recordId: string) => {
+    const saved = vault.clearRecordMessages(recordId)
+    if (saved) void vault.indexRecordEmbedding(recordId, true).catch(() => {})
+    return saved
+  })
+  ipcMain.handle(
+    'cwk:mentor-regenerate',
+    async (event, params: { requestId: string; recordId: string; targetMessageId: string }) => {
+      void mentor.regenerateMessage(params, (streamEvent) => {
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('cwk:mentor-stream', streamEvent)
+        }
+      })
+      return { accepted: true }
+    }
+  )
 }
 
 process.on('uncaughtException', (err) => {

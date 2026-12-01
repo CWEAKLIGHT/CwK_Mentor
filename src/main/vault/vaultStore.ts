@@ -499,6 +499,40 @@ export class VaultStore {
     return true
   }
 
+  /**
+   * 删除单条/多条对话消息，同时自动回收被删消息独占的临时附图
+   */
+  deleteRecordMessages(recordId: string, messageIds: string[]): StudyRecord | null {
+    const existing = this.getRecord(recordId)
+    if (!existing) return null
+    const idSet = new Set(messageIds)
+    const removedAssets = new Set<string>()
+    const kept = existing.messages.filter((m) => {
+      if (idSet.has(m.id)) {
+        for (const img of m.images || []) {
+          if (img && !img.startsWith('data:')) removedAssets.add(path.basename(img))
+        }
+        return false
+      }
+      return true
+    })
+    const saved = this.saveRecord({ ...existing, messages: kept })
+    // 剔除当前记录仍引用的资源后再 GC
+    const stillUsed = this.collectRecordAssetNames(saved)
+    for (const u of stillUsed) removedAssets.delete(u)
+    this.garbageCollectAssets(removedAssets, '')
+    return saved
+  }
+
+  clearRecordMessages(recordId: string): StudyRecord | null {
+    const existing = this.getRecord(recordId)
+    if (!existing) return null
+    return this.deleteRecordMessages(
+      recordId,
+      existing.messages.map((m) => m.id)
+    )
+  }
+
   listRecords(subject?: SubjectId): StudyRecordSummary[] {
     const list: StudyRecordSummary[] = []
     for (const item of this.summaryCache.values()) {

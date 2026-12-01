@@ -14,6 +14,11 @@ import {
   Loader2,
   AlertCircle,
   Images,
+  Minimize2,
+  RotateCw,
+  Trash2,
+  ListChecks,
+  Eraser,
   X
 } from 'lucide-react'
 import type { MentorActionMode, ToolEventBadge } from '../../../../shared/types'
@@ -35,6 +40,11 @@ export const MentorSidebar: React.FC = () => {
 
   const sendMentor = useAppStore((s) => s.sendMentor)
   const stopMentor = useAppStore((s) => s.stopMentor)
+  const compactCurrentConversation = useAppStore((s) => s.compactCurrentConversation)
+  const cleanupInvalidMessages = useAppStore((s) => s.cleanupInvalidMessages)
+  const deleteMessages = useAppStore((s) => s.deleteMessages)
+  const clearCurrentConversation = useAppStore((s) => s.clearCurrentConversation)
+  const regenerateMessage = useAppStore((s) => s.regenerateMessage)
   const setActiveModal = useAppStore((s) => s.setActiveModal)
   const pinCardToCanvas = useAppStore((s) => s.pinCardToCanvas)
   const addProblemImage = useAppStore((s) => s.addProblemImage)
@@ -45,6 +55,10 @@ export const MentorSidebar: React.FC = () => {
 
   const [input, setInput] = useState('')
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({})
+  const [compacting, setCompacting] = useState(false)
+  const [batchMode, setBatchMode] = useState(false)
+  const [selectedMsgIds, setSelectedMsgIds] = useState<string[]>([])
+  const [confirmClear, setConfirmClear] = useState(false)
   const [sidebarWidth, setSidebarWidth] = useState(settings.canvas.mentorWidth || 430)
   const [inputHeight, setInputHeight] = useState(112)
   const listRef = useRef<HTMLDivElement>(null)
@@ -61,9 +75,36 @@ export const MentorSidebar: React.FC = () => {
     }
   }, [activeRecord?.messages.length, streamingText, streamingThinking, streamingTools.length])
 
+  useEffect(() => {
+    setBatchMode(false)
+    setSelectedMsgIds([])
+    setConfirmClear(false)
+  }, [activeRecord?.id])
+
   if (!mentorOpen || !activeRecord) return null
 
   const isStreaming = Boolean(streamingRequestId)
+
+  const handleCompact = async () => {
+    if (compacting || isStreaming) return
+    setCompacting(true)
+    try {
+      await compactCurrentConversation()
+    } finally {
+      setCompacting(false)
+    }
+  }
+
+  const toggleSelectMsg = (id: string) => {
+    setSelectedMsgIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+  }
+
+  const handleBatchDelete = async () => {
+    if (selectedMsgIds.length === 0) return
+    await deleteMessages(selectedMsgIds)
+    setSelectedMsgIds([])
+    setBatchMode(false)
+  }
 
   // 拖拽左侧边栏调宽
   const startWidthResize = (e: React.PointerEvent) => {
@@ -221,7 +262,94 @@ export const MentorSidebar: React.FC = () => {
             </span>
           )}
         </div>
+
+        {/* 对话管理快捷图标：压缩 / 清理无效 / 批量勾选删 / 清空 */}
+        {activeRecord.messages.length > 0 && (
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              disabled={isStreaming || compacting || activeRecord.messages.length < 4}
+              onClick={() => void handleCompact()}
+              className="p-1.5 rounded-lg hover:bg-slate-500/10 opacity-70 hover:opacity-100 disabled:opacity-25 transition"
+              title="压缩对话：把较早的多轮聊天浓缩成高密度要点，节省 Token"
+            >
+              {compacting ? <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-500" /> : <Minimize2 className="w-3.5 h-3.5" />}
+            </button>
+            <button
+              disabled={isStreaming}
+              onClick={() => void cleanupInvalidMessages()}
+              className="p-1.5 rounded-lg hover:bg-slate-500/10 opacity-70 hover:opacity-100 disabled:opacity-25 transition"
+              title="一键清理无效内容（空回复 / 报错中断 / 测试水句）"
+            >
+              <Eraser className="w-3.5 h-3.5" />
+            </button>
+            <button
+              disabled={isStreaming}
+              onClick={() => {
+                setBatchMode((b) => !b)
+                setSelectedMsgIds([])
+              }}
+              className={`p-1.5 rounded-lg transition ${
+                batchMode
+                  ? 'bg-sky-500/18 text-sky-600 dark:text-sky-300'
+                  : 'hover:bg-slate-500/10 opacity-70 hover:opacity-100'
+              }`}
+              title="批量勾选删除多余对话"
+            >
+              <ListChecks className="w-3.5 h-3.5" />
+            </button>
+            {confirmClear ? (
+              <button
+                onClick={() => {
+                  setConfirmClear(false)
+                  void clearCurrentConversation()
+                }}
+                onMouseLeave={() => setConfirmClear(false)}
+                className="px-2 py-1 rounded-lg bg-rose-600 text-white text-[11px] font-medium"
+                title="点击确认清空当前所有对话"
+              >
+                确认清空
+              </button>
+            ) : (
+              <button
+                disabled={isStreaming}
+                onClick={() => setConfirmClear(true)}
+                className="p-1.5 rounded-lg hover:bg-rose-500/15 hover:text-rose-500 opacity-65 hover:opacity-100 disabled:opacity-25 transition"
+                title="清空当前对话（保留画布草稿与题干）"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
       </div>
+
+      {/* 批量勾选删除浮动条 */}
+      {batchMode && (
+        <div
+          className="px-3.5 py-2 border-b flex items-center justify-between text-xs bg-sky-500/8"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <span>已选中 {selectedMsgIds.length} 条对话</span>
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => {
+                setBatchMode(false)
+                setSelectedMsgIds([])
+              }}
+              className="px-2 py-1 rounded-lg hover:bg-slate-500/10"
+            >
+              取消
+            </button>
+            <button
+              disabled={selectedMsgIds.length === 0}
+              onClick={() => void handleBatchDelete()}
+              className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-medium disabled:opacity-40"
+            >
+              删除所选
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 三大高频学习快捷动作 */}
       <div
@@ -281,15 +409,39 @@ export const MentorSidebar: React.FC = () => {
 
         {activeRecord.messages.map((msg) => {
           const isUser = msg.role === 'user'
+          const isSystem = msg.role === 'system'
           const showThink = expandedThinking[msg.id]
+          const isChecked = selectedMsgIds.includes(msg.id)
           return (
-            <div key={msg.id} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
+            <div
+              key={msg.id}
+              onClick={() => batchMode && toggleSelectMsg(msg.id)}
+              className={`group flex items-start gap-2 ${isUser ? 'flex-row-reverse' : 'flex-row'} ${
+                batchMode ? 'cursor-pointer' : ''
+              }`}
+            >
+              {batchMode && (
+                <input
+                  type="checkbox"
+                  checked={isChecked}
+                  onChange={() => toggleSelectMsg(msg.id)}
+                  onClick={(e) => e.stopPropagation()}
+                  className="mt-2.5 w-3.5 h-3.5 accent-sky-600 shrink-0"
+                />
+              )}
+
               <div
-                className={`max-w-[94%] rounded-2xl px-3.5 py-2.5 border ${
-                  isUser ? 'bg-sky-500/12 border-sky-500/20' : ''
+                className={`max-w-[94%] rounded-2xl px-3.5 py-2.5 border transition ${
+                  isChecked ? 'ring-2 ring-rose-500/60' : ''
+                } ${
+                  isUser
+                    ? 'bg-sky-500/12 border-sky-500/20'
+                    : isSystem
+                      ? 'border-dashed bg-amber-500/6 border-amber-500/35 w-full max-w-full'
+                      : ''
                 }`}
                 style={
-                  !isUser
+                  !isUser && !isSystem
                     ? {
                         backgroundColor: 'var(--bg-elevated)',
                         borderColor: 'var(--border-subtle)'
@@ -329,18 +481,41 @@ export const MentorSidebar: React.FC = () => {
                   <MarkdownMath content={msg.content} />
                 )}
 
-                {!isUser && (
+                {/* 单条气泡悬停操作：重新生成 / 钉到画布 / 删除此条 */}
+                {!batchMode && (
                   <div
-                    className="mt-2 pt-1.5 border-t flex items-center justify-end gap-2 opacity-60 hover:opacity-100 transition"
+                    className="mt-1.5 pt-1 border-t flex items-center justify-end gap-2.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition text-[11px]"
                     style={{ borderColor: 'var(--border-subtle)' }}
                   >
+                    {!isSystem && (
+                      <button
+                        disabled={isStreaming}
+                        onClick={() => void regenerateMessage(msg.id)}
+                        className="flex items-center gap-1 opacity-75 hover:opacity-100 hover:text-sky-600 dark:hover:text-sky-300 disabled:opacity-30"
+                        title={isUser ? '以这句重新发送生成回复' : '重新生成这条回答'}
+                      >
+                        <RotateCw className="w-3 h-3" />
+                        <span>{isUser ? '重试' : '重新生成'}</span>
+                      </button>
+                    )}
+                    {!isUser && !isSystem && (
+                      <button
+                        onClick={() => pinCardToCanvas('导师要点', msg.content.slice(0, 600))}
+                        className="flex items-center gap-1 opacity-75 hover:opacity-100 hover:text-sky-600 dark:hover:text-sky-300"
+                        title="把这条公式/结论钉到画布上对照演算"
+                      >
+                        <Pin className="w-3 h-3" />
+                        <span>钉到画布</span>
+                      </button>
+                    )}
                     <button
-                      onClick={() => pinCardToCanvas('导师要点', msg.content.slice(0, 600))}
-                      className="flex items-center gap-1 text-xs hover:text-sky-600 dark:hover:text-sky-300"
-                      title="把这条公式/结论钉到画布上对照演算"
+                      disabled={isStreaming}
+                      onClick={() => void deleteMessages([msg.id])}
+                      className="flex items-center gap-1 opacity-70 hover:opacity-100 hover:text-rose-500 disabled:opacity-30"
+                      title="删除这条消息"
                     >
-                      <Pin className="w-3.5 h-3.5" />
-                      <span>钉到画布</span>
+                      <Trash2 className="w-3 h-3" />
+                      <span>删除</span>
                     </button>
                   </div>
                 )}

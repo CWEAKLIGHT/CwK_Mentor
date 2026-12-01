@@ -157,12 +157,12 @@ export async function runDirectApiTurn(params: {
     subjects: settings.subjects
   })
 
-  // 组装上下文历史（最近 12 条文本历史，控制 token）
+  // 组装上下文历史（保留压缩摘要 system 消息与最近 12 条对话）
   const historyMsgs: Array<Record<string, any>> = record.messages
-    .slice(-12)
-    .filter((m) => m.role === 'user' || m.role === 'assistant')
+    .slice(-14)
+    .filter((m) => m.role === 'user' || m.role === 'assistant' || m.role === 'system')
     .map((m) => ({
-      role: m.role,
+      role: m.role === 'system' ? 'assistant' : m.role,
       content: m.content
     }))
 

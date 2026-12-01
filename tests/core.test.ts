@@ -15,6 +15,8 @@ import {
   testDirectApiConnection
 } from '../src/main/ai/directApiEngine'
 import { AcpClientManager, evaluateAcpPermissionRequest } from '../src/main/ai/acpEngine'
+import { compactRecordMessages, findInvalidMessageIds } from '../src/main/ai/conversationTools'
+import { MentorService } from '../src/main/ai/mentorService'
 import { sanitizeSvgMarkup } from '../src/shared/svgSanitize'
 
 const tempDirs: string[] = []
@@ -492,5 +494,75 @@ describe('工程可靠性与安全加固回归测试', () => {
     expect(cal['2026-12-02'].circuits.draftEdits).toBe(1)
     expect(cal['2026-12-02'].circuits.aiTurns).toBe(1)
     expect(cal['2026-12-02'].calculus.overlaySaves).toBe(1)
+  })
+
+  it('对话管理：支持无效内容清理、对话压缩、单条删除资源回收与单句重新生成', async () => {
+    const vault = makeTempVault()
+    const rec = vault.createRecord('calculus', '对话管理测试题')
+    const turnImg = vault.saveAssetDataUrl(tinyPng, 'turn')
+
+    vault.saveRecord({
+      ...rec,
+      messages: [
+        { id: 'm1', role: 'user', content: 'test', createdAt: 1 },
+        { id: 'm2', role: 'assistant', content: '（未收到文本回复）', createdAt: 2 },
+        { id: 'm3', role: 'user', content: '求 sin(x)^2 的积分', images: [turnImg], createdAt: 3 },
+        { id: 'm4', role: 'assistant', content: '用倍角公式降次：$\\sin^2 x = \\frac{1-\\cos 2x}{2}$。', createdAt: 4 },
+        { id: 'm5', role: 'user', content: '那不定积分结果是多少？', createdAt: 5 },
+        { id: 'm6', role: 'assistant', content: '结果为 $\\frac{x}{2} - \\frac{\\sin 2x}{4} + C$。', createdAt: 6 }
+      ]
+    })
+
+    // 1. 识别并清理无效内容（m1 测试水句 + m2 空回复占位）
+    const invalidIds = findInvalidMessageIds(vault.getRecord(rec.id)!.messages)
+    expect(invalidIds).toContain('m1')
+    expect(invalidIds).toContain('m2')
+    expect(invalidIds).not.toContain('m3')
+
+    const mentor = new MentorService(vault)
+    const cleanRes = mentor.cleanupInvalidMessages(rec.id)
+    expect(cleanRes.removedCount).toBe(2)
+    expect(vault.getRecord(rec.id)!.messages).toHaveLength(4)
+
+    // 2. 对话压缩（4 条浓缩为 1 条压缩摘要 + 最近 2 条原文）
+    const settings = createDefaultSettings()
+    const cmp = await compactRecordMessages(settings, vault.getRecord(rec.id)!, 2)
+    expect(cmp.removedCount).toBe(2)
+    expect(cmp.compactedMessages).toHaveLength(3)
+    expect(cmp.compactedMessages[0].role).toBe('system')
+
+    // 3. 单条删除同时回收该条消息独占的临时附图
+    expect(fs.existsSync(vault.getAssetPath(turnImg))).toBe(true)
+    vault.deleteRecordMessages(rec.id, ['m3'])
+    expect(fs.existsSync(vault.getAssetPath(turnImg))).toBe(false)
+
+    // 4. 单句重新生成：起本地 Mock OpenAI SSE 确认针对 m6 重新生成新回答
+    const mockApi = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: '重新生成后的精简答案：x/2 - sin(2x)/4 + C' } }] })}\n\n`
+      )
+      res.write('data: [DONE]\n\n')
+      res.end()
+    })
+    await new Promise<void>((resolve) => mockApi.listen(0, '127.0.0.1', resolve))
+    const port = (mockApi.address() as any).port
+    try {
+      settings.api.baseUrl = `http://127.0.0.1:${port}/v1`
+      settings.api.apiKey = 'sk-regen'
+      settings.api.enableMemoryTools = false
+      vault.saveSettings(settings)
+
+      await mentor.regenerateMessage(
+        { requestId: 'req_regen', recordId: rec.id, targetMessageId: 'm6' },
+        () => {}
+      )
+      const afterRegen = vault.getRecord(rec.id)!.messages
+      const lastMsg = afterRegen[afterRegen.length - 1]
+      expect(lastMsg.role).toBe('assistant')
+      expect(lastMsg.content).toContain('重新生成后的精简答案')
+    } finally {
+      mockApi.close()
+    }
   })
 })
