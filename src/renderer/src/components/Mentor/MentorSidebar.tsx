@@ -19,6 +19,9 @@ import {
   Trash2,
   ListChecks,
   Eraser,
+  RefreshCw,
+  Search,
+  Check,
   X
 } from 'lucide-react'
 import type { MentorActionMode, ToolEventBadge } from '../../../../shared/types'
@@ -52,6 +55,7 @@ export const MentorSidebar: React.FC = () => {
   const removePendingAttachment = useAppStore((s) => s.removePendingAttachment)
   const openRecord = useAppStore((s) => s.openRecord)
   const updateSettings = useAppStore((s) => s.updateSettings)
+  const showToast = useAppStore((s) => s.showToast)
 
   const [input, setInput] = useState('')
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({})
@@ -59,6 +63,9 @@ export const MentorSidebar: React.FC = () => {
   const [batchMode, setBatchMode] = useState(false)
   const [selectedMsgIds, setSelectedMsgIds] = useState<string[]>([])
   const [confirmClear, setConfirmClear] = useState(false)
+  const [modelPickerOpen, setModelPickerOpen] = useState(false)
+  const [modelSearch, setModelSearch] = useState('')
+  const [loadingModels, setLoadingModels] = useState(false)
   const [sidebarWidth, setSidebarWidth] = useState(settings.canvas.mentorWidth || 430)
   const [inputHeight, setInputHeight] = useState(112)
   const listRef = useRef<HTMLDivElement>(null)
@@ -166,7 +173,35 @@ export const MentorSidebar: React.FC = () => {
 
   const toggleEngineQuick = async () => {
     const nextEngine = settings.activeEngine === 'api' ? 'acp' : 'api'
+    setModelPickerOpen(false)
     await updateSettings({ ...settings, activeEngine: nextEngine })
+  }
+
+  const refreshSidebarModels = async () => {
+    setLoadingModels(true)
+    try {
+      const models = await window.cwk.fetchModels(settings, 'api')
+      await updateSettings({
+        ...settings,
+        api: { ...settings.api, availableModels: models }
+      })
+      showToast(`已刷新 ${models.length} 个可用模型`)
+    } catch (err) {
+      showToast(`拉取模型失败：${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setLoadingModels(false)
+    }
+  }
+
+  const switchModelQuick = async (modelId: string) => {
+    setModelPickerOpen(false)
+    setModelSearch('')
+    if (modelId === settings.api.model) return
+    await updateSettings({
+      ...settings,
+      api: { ...settings.api, model: modelId }
+    })
+    showToast(`已切换模型：${modelId}`)
   }
 
   const renderToolBadges = (badges?: ToolEventBadge[]) => {
@@ -224,7 +259,7 @@ export const MentorSidebar: React.FC = () => {
 
       {/* 极简导师头部 */}
       <div
-        className="flex items-center justify-between px-4 py-2.5 border-b text-xs"
+        className="relative flex items-center justify-between px-4 py-2.5 border-b text-xs"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
         <div className="flex items-center gap-2 min-w-0">
@@ -241,27 +276,121 @@ export const MentorSidebar: React.FC = () => {
           />
           <button
             onClick={() => void toggleEngineQuick()}
-            className="font-semibold truncate hover:opacity-80 text-sm"
+            className="px-1.5 py-0.5 rounded-md bg-slate-500/12 hover:bg-slate-500/20 text-[11px] font-semibold shrink-0 transition"
             title="点击快速切换 API / ACP 引擎"
           >
-            {settings.activeEngine === 'acp'
-              ? `ACP · ${acpStatus.agentName || acpStatus.profileName || '未连接'}`
-              : `API · ${settings.api.model || '未配置'}`}
+            {settings.activeEngine === 'acp' ? 'ACP' : 'API'}
           </button>
+
+          {settings.activeEngine === 'api' ? (
+            <button
+              onClick={() => {
+                const next = !modelPickerOpen
+                setModelPickerOpen(next)
+                if (next && (!settings.api.availableModels || settings.api.availableModels.length === 0)) {
+                  void refreshSidebarModels()
+                }
+              }}
+              className="flex items-center gap-1 font-semibold truncate hover:opacity-80 text-sm min-w-0"
+              title="点击快速搜索切换模型"
+            >
+              <span className="truncate">{settings.api.model || '选择模型'}</span>
+              <ChevronDown className="w-3.5 h-3.5 opacity-60 shrink-0" />
+            </button>
+          ) : (
+            <button
+              onClick={() => setActiveModal('settings', 'acp')}
+              className="font-semibold truncate hover:opacity-80 text-sm"
+              title="点击管理 ACP Agent 连接"
+            >
+              {acpStatus.agentName || acpStatus.profileName || '未连接'}
+            </button>
+          )}
+
           {settings.activeEngine === 'api' && settings.api.proxy.enabled && (
-            <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300 text-[11px]">
+            <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300 text-[11px] shrink-0">
               代理
             </span>
           )}
           {settings.embedding.enabled && (
             <span
-              className="px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-600 dark:text-violet-300 text-[11px] flex items-center gap-0.5"
+              className="px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-600 dark:text-violet-300 text-[11px] flex items-center gap-0.5 shrink-0"
               title="向量记忆库已启用"
             >
               <Database className="w-3 h-3" /> 记忆
             </span>
           )}
         </div>
+
+        {/* 导师栏顶部一键搜索切模型浮层 */}
+        {modelPickerOpen && settings.activeEngine === 'api' && (() => {
+          const allModels = settings.api.availableModels || []
+          const filteredModels = modelSearch.trim()
+            ? allModels.filter((m) => m.toLowerCase().includes(modelSearch.trim().toLowerCase()))
+            : allModels
+          return (
+            <>
+              <div className="fixed inset-0 z-30" onClick={() => setModelPickerOpen(false)} />
+              <div
+                className="absolute left-3 right-3 top-full mt-1 z-40 rounded-xl border shadow-2xl overflow-hidden"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)'
+                }}
+              >
+                <div
+                  className="flex items-center gap-2 px-3 py-2 border-b"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  <Search className="w-3.5 h-3.5 opacity-50 shrink-0" />
+                  <input
+                    value={modelSearch}
+                    onChange={(e) => setModelSearch(e.target.value)}
+                    placeholder={`搜索切换模型（共 ${allModels.length} 个）…`}
+                    className="flex-1 bg-transparent text-xs outline-none"
+                    autoFocus
+                  />
+                  <button
+                    disabled={loadingModels}
+                    onClick={() => void refreshSidebarModels()}
+                    className="p-1 rounded-lg hover:bg-slate-500/12 opacity-70 hover:opacity-100"
+                    title="重新从接口拉取可用模型"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingModels ? 'animate-spin text-sky-500' : ''}`} />
+                  </button>
+                </div>
+                <div className="max-h-64 overflow-y-auto p-1">
+                  {loadingModels ? (
+                    <div className="py-5 text-center text-xs opacity-60">正在拉取可用模型…</div>
+                  ) : filteredModels.length === 0 ? (
+                    <div className="py-5 text-center text-xs opacity-55">
+                      {allModels.length === 0 ? '暂无模型列表，点击右上角刷新拉取或前往设置配置' : '无匹配模型'}
+                    </div>
+                  ) : (
+                    filteredModels.map((m) => {
+                      const active = m === settings.api.model
+                      return (
+                        <button
+                          key={m}
+                          onClick={() => void switchModelQuick(m)}
+                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-xs font-mono transition ${
+                            active
+                              ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300 font-semibold'
+                              : 'hover:bg-slate-500/10'
+                          }`}
+                        >
+                          <span className="truncate">{m}</span>
+                          {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                        </button>
+                      )
+                    })
+                  )}
+                </div>
+              </div>
+            </>
+          )
+        })()}
 
         {/* 对话管理快捷图标：压缩 / 清理无效 / 批量勾选删 / 清空 */}
         {activeRecord.messages.length > 0 && (

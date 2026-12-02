@@ -83,6 +83,7 @@ export interface CwkApiBridge {
   testEmbedding(settings?: AppSettings): Promise<TestConnectionResult>
 
   testApi(settings?: AppSettings): Promise<TestConnectionResult>
+  fetchModels(settings?: AppSettings, target?: 'api' | 'embedding'): Promise<string[]>
   getAcpStatus(): Promise<AcpConnectionStatus>
   connectAcp(profileId?: string): Promise<AcpConnectionStatus>
   disconnectAcp(): Promise<void>
@@ -169,6 +170,7 @@ const api: CwkApiBridge = {
   testEmbedding: (s) => ipcRenderer.invoke('cwk:test-embedding', s),
 
   testApi: (s) => ipcRenderer.invoke('cwk:test-api', s),
+  fetchModels: (s, target) => ipcRenderer.invoke('cwk:fetch-models', s, target),
   getAcpStatus: () => ipcRenderer.invoke('cwk:acp-status'),
   connectAcp: (profileId) => ipcRenderer.invoke('cwk:acp-connect', profileId),
   disconnectAcp: () => ipcRenderer.invoke('cwk:acp-disconnect'),

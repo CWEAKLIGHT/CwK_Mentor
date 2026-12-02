@@ -13,7 +13,10 @@ import {
   Plus,
   Trash2,
   Sun,
-  Moon
+  Moon,
+  ChevronDown,
+  Search,
+  Check
 } from 'lucide-react'
 import type {
   AppSettings,
@@ -54,6 +57,9 @@ export const SettingsModal: React.FC = () => {
   const [apiTest, setApiTest] = useState<TestConnectionResult | null>(null)
   const [embTest, setEmbTest] = useState<TestConnectionResult | null>(null)
   const [testing, setTesting] = useState(false)
+  const [fetchingModels, setFetchingModels] = useState(false)
+  const [fetchingEmbModels, setFetchingEmbModels] = useState(false)
+  const [embModelList, setEmbModelList] = useState<string[]>([])
   const [reindexing, setReindexing] = useState(false)
   const [vaultPath, setVaultPath] = useState('')
   const [detectedPenSlot, setDetectedPenSlot] = useState<'rightButton' | 'eraserButton' | 'middleButton' | null>(null)
@@ -92,9 +98,42 @@ export const SettingsModal: React.FC = () => {
     setTesting(true)
     setApiTest(null)
     try {
-      setApiTest(await window.cwk.testApi(draft))
+      const res = await window.cwk.testApi(draft)
+      setApiTest(res)
+      if (res.ok && res.models && res.models.length > 0) {
+        setDraft((d) => ({
+          ...d,
+          api: { ...d.api, availableModels: res.models }
+        }))
+      }
     } finally {
       setTesting(false)
+    }
+  }
+
+  const handleFetchApiModels = async () => {
+    setFetchingModels(true)
+    try {
+      const models = await window.cwk.fetchModels(draft, 'api')
+      setDraft((d) => ({ ...d, api: { ...d.api, availableModels: models } }))
+      showToast(models.length > 0 ? `已拉取 ${models.length} 个可用模型` : '接口未返回模型列表，可直接手动输入')
+    } catch (err) {
+      showToast(`拉取模型失败：${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setFetchingModels(false)
+    }
+  }
+
+  const handleFetchEmbModels = async () => {
+    setFetchingEmbModels(true)
+    try {
+      const models = await window.cwk.fetchModels(draft, 'embedding')
+      setEmbModelList(models)
+      showToast(models.length > 0 ? `已拉取 ${models.length} 个模型（向量模型已置顶）` : '接口未返回模型列表')
+    } catch (err) {
+      showToast(`拉取向量模型失败：${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setFetchingEmbModels(false)
     }
   }
 
@@ -293,16 +332,17 @@ export const SettingsModal: React.FC = () => {
                         style={{ borderColor: 'var(--border-subtle)' }}
                       />
                     </label>
-                    <label className="space-y-1.5">
-                      <span className="text-xs font-medium opacity-70">模型名称</span>
-                      <input
+                    <div className="space-y-1.5">
+                      <span className="text-xs font-medium opacity-70">模型名称（可下拉选择或手填）</span>
+                      <ModelPickerInput
                         value={draft.api.model}
-                        onChange={(e) => setDraft((d) => ({ ...d, api: { ...d.api, model: e.target.value } }))}
+                        models={draft.api.availableModels || []}
+                        loading={fetchingModels}
                         placeholder="gpt-4o / gemini-2.5-pro"
-                        className={inputCls}
-                        style={{ borderColor: 'var(--border-subtle)' }}
+                        onChange={(val) => setDraft((d) => ({ ...d, api: { ...d.api, model: val } }))}
+                        onRefresh={() => void handleFetchApiModels()}
                       />
-                    </label>
+                    </div>
                   </div>
 
                   <label className="block space-y-1.5">
@@ -577,18 +617,19 @@ export const SettingsModal: React.FC = () => {
                   )}
 
                   <div className="grid grid-cols-3 gap-4">
-                    <label className="col-span-2 space-y-1.5">
-                      <span className="text-xs font-medium opacity-70">向量模型名称</span>
-                      <input
+                    <div className="col-span-2 space-y-1.5">
+                      <span className="text-xs font-medium opacity-70">向量模型名称（可拉取选择或手填）</span>
+                      <ModelPickerInput
                         value={draft.embedding.model}
-                        onChange={(e) =>
-                          setDraft((d) => ({ ...d, embedding: { ...d.embedding, model: e.target.value } }))
-                        }
+                        models={embModelList.length > 0 ? embModelList : draft.api.availableModels || []}
+                        loading={fetchingEmbModels}
                         placeholder="text-embedding-3-small / BAAI/bge-m3"
-                        className={`${inputCls} font-mono`}
-                        style={{ borderColor: 'var(--border-subtle)' }}
+                        onChange={(val) =>
+                          setDraft((d) => ({ ...d, embedding: { ...d.embedding, model: val } }))
+                        }
+                        onRefresh={() => void handleFetchEmbModels()}
                       />
-                    </label>
+                    </div>
                     <label className="space-y-1.5">
                       <span className="text-xs font-medium opacity-70">召回数量 Top-K</span>
                       <input
@@ -1115,6 +1156,132 @@ export const SettingsModal: React.FC = () => {
           </div>
         </div>
       </div>
+    </div>
+  )
+}
+
+const ModelPickerInput: React.FC<{
+  value: string
+  models: string[]
+  loading: boolean
+  placeholder: string
+  onChange: (val: string) => void
+  onRefresh: () => void
+}> = ({ value, models, loading, placeholder, onChange, onRefresh }) => {
+  const [open, setOpen] = useState(false)
+  const [filter, setFilter] = useState('')
+
+  const filtered = filter.trim()
+    ? models.filter((m) => m.toLowerCase().includes(filter.trim().toLowerCase()))
+    : models
+
+  return (
+    <div className="relative">
+      <div className="flex items-center gap-1.5">
+        <div
+          className="flex-1 flex items-center rounded-xl border px-2.5 focus-within:border-sky-500 transition-colors"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <input
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            onFocus={() => models.length > 0 && setOpen(true)}
+            placeholder={placeholder}
+            className="flex-1 py-2 bg-transparent text-sm font-mono outline-none min-w-0"
+          />
+          <button
+            type="button"
+            onClick={() => {
+              if (models.length === 0 && !loading) {
+                onRefresh()
+                setOpen(true)
+              } else {
+                setOpen((o) => !o)
+              }
+            }}
+            className="p-1 rounded-lg hover:bg-slate-500/12 opacity-65 hover:opacity-100 shrink-0"
+            title={models.length > 0 ? `展开模型列表 (${models.length})` : '点击拉取可用模型'}
+          >
+            <ChevronDown className={`w-4 h-4 transition-transform ${open ? 'rotate-180' : ''}`} />
+          </button>
+        </div>
+
+        <button
+          type="button"
+          disabled={loading}
+          onClick={() => {
+            onRefresh()
+            setOpen(true)
+          }}
+          className="px-2.5 py-2 rounded-xl border hover:bg-slate-500/10 text-xs flex items-center gap-1 shrink-0 disabled:opacity-45"
+          style={{ borderColor: 'var(--border-subtle)' }}
+          title="从接口拉取最新可用模型列表"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-sky-500' : ''}`} />
+          <span>拉取</span>
+        </button>
+      </div>
+
+      {open && (
+        <>
+          <div className="fixed inset-0 z-20" onClick={() => setOpen(false)} />
+          <div
+            className="absolute left-0 right-0 top-full mt-1.5 z-30 rounded-xl border shadow-xl overflow-hidden"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-primary)'
+            }}
+          >
+            <div
+              className="flex items-center gap-2 px-3 py-2 border-b"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              <Search className="w-3.5 h-3.5 opacity-50 shrink-0" />
+              <input
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                placeholder={`搜索模型（共 ${models.length} 个）…`}
+                className="flex-1 bg-transparent text-xs outline-none"
+                autoFocus
+              />
+            </div>
+
+            <div className="max-h-56 overflow-y-auto p-1">
+              {loading ? (
+                <div className="py-5 text-center text-xs opacity-60">正在拉取可用模型列表…</div>
+              ) : filtered.length === 0 ? (
+                <div className="py-5 text-center text-xs opacity-55">
+                  {models.length === 0 ? '暂无已拉取模型，请先点右侧「拉取」或测试连通性' : '没有匹配的模型'}
+                </div>
+              ) : (
+                filtered.map((m) => {
+                  const active = m === value
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => {
+                        onChange(m)
+                        setOpen(false)
+                        setFilter('')
+                      }}
+                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-xs font-mono transition ${
+                        active
+                          ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300 font-semibold'
+                          : 'hover:bg-slate-500/10'
+                      }`}
+                    >
+                      <span className="truncate">{m}</span>
+                      {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                    </button>
+                  )
+                })
+              )}
+            </div>
+          </div>
+        </>
+      )}
     </div>
   )
 }

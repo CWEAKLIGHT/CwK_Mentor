@@ -240,6 +240,7 @@ export interface DirectApiConfig {
   baseUrl: string // e.g. https://api.openai.com/v1
   apiKey: string // stored encrypted via safeStorage in main process
   model: string // e.g. gpt-4o / gemini-2.5-pro / deepseek-chat
+  availableModels?: string[] // 缓存的可用模型列表，方便随时下拉切换
   temperature: number
   maxTokens: number
   proxy: ProxyConfig
@@ -370,4 +371,5 @@ export interface TestConnectionResult {
   latencyMs: number
   message: string
   details?: string
+  models?: string[]
 }

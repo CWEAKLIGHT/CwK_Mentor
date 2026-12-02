@@ -10,7 +10,7 @@ import type {
 import type { VaultStore } from '../vault/vaultStore'
 import { AcpClientManager } from './acpEngine'
 import { compactRecordMessages, findInvalidMessageIds } from './conversationTools'
-import { runDirectApiTurn, testDirectApiConnection } from './directApiEngine'
+import { fetchAvailableModels, runDirectApiTurn, testDirectApiConnection } from './directApiEngine'
 
 export class MentorService {
   private vault: VaultStore
@@ -44,6 +44,10 @@ export class MentorService {
 
   async testApi(settings?: AppSettings): Promise<TestConnectionResult> {
     return testDirectApiConnection(settings || this.vault.getSettings())
+  }
+
+  async fetchModels(settings?: AppSettings, target: 'api' | 'embedding' = 'api'): Promise<string[]> {
+    return fetchAvailableModels(settings || this.vault.getSettings(), target)
   }
 
   async testEmbedding(settings?: AppSettings): Promise<TestConnectionResult> {

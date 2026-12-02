@@ -348,6 +348,9 @@ function registerIpcHandlers(): void {
 
   // ---- 双引擎 AI 导师（API + ACP + 本地代理） ----
   ipcMain.handle('cwk:test-api', (_e, settings?: AppSettings) => mentor.testApi(settings))
+  ipcMain.handle('cwk:fetch-models', (_e, settings?: AppSettings, target?: 'api' | 'embedding') =>
+    mentor.fetchModels(settings, target || 'api')
+  )
   ipcMain.handle('cwk:acp-status', () => mentor.getAcpStatus())
   ipcMain.handle('cwk:acp-connect', (_e, profileId?: string) => mentor.connectAcp(profileId))
   ipcMain.handle('cwk:acp-disconnect', () => mentor.disconnectAcp())

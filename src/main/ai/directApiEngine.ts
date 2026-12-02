@@ -71,7 +71,58 @@ function resolveModelsUrl(baseUrl: string): string {
   if (clean.endsWith('/chat/completions')) {
     return clean.replace(/\/chat\/completions$/, '/models')
   }
+  if (clean.endsWith('/embeddings')) {
+    return clean.replace(/\/embeddings$/, '/models')
+  }
   return `${clean}/models`
+}
+
+export async function fetchAvailableModels(
+  settings: AppSettings,
+  target: 'api' | 'embedding' = 'api'
+): Promise<string[]> {
+  const useEmbOwn = target === 'embedding' && !settings.embedding.reuseApiAuth
+  const baseUrl = useEmbOwn ? settings.embedding.baseUrl : settings.api.baseUrl
+  const apiKey = useEmbOwn ? settings.embedding.apiKey : settings.api.apiKey
+  const proxy =
+    target === 'embedding'
+      ? settings.embedding.useProxy
+        ? settings.api.proxy
+        : undefined
+      : settings.api.proxy
+
+  if (!baseUrl.trim()) throw new Error('请先填写接口地址 (Base URL)')
+  if (!apiKey.trim()) throw new Error('请先填写 API Key')
+
+  const res = await requestJson<{ data?: Array<{ id?: string }> }>({
+    url: resolveModelsUrl(baseUrl),
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${apiKey.trim()}`
+    },
+    proxy,
+    timeoutMs: 18_000
+  })
+
+  const rawList = Array.isArray(res.data?.data) ? res.data.data : []
+  const unique = Array.from(
+    new Set(
+      rawList
+        .map((m) => (typeof m?.id === 'string' ? m.id.trim() : ''))
+        .filter(Boolean)
+    )
+  ).sort((a, b) => a.localeCompare(b))
+
+  if (target === 'embedding') {
+    // 把 embedding 类模型优先排在前面，同时保留全部模型供自由选择
+    return unique.sort((a, b) => {
+      const ae = /embed|bge|m3e|e5|gte|rerank/i.test(a) ? 0 : 1
+      const be = /embed|bge|m3e|e5|gte|rerank/i.test(b) ? 0 : 1
+      if (ae !== be) return ae - be
+      return a.localeCompare(b)
+    })
+  }
+  return unique
 }
 
 export async function testDirectApiConnection(settings: AppSettings): Promise<TestConnectionResult> {
@@ -88,18 +139,12 @@ export async function testDirectApiConnection(settings: AppSettings): Promise<Te
   }
 
   try {
-    const res = await requestJson<{ data?: Array<{ id: string }> }>({
-      url: resolveModelsUrl(api.baseUrl),
-      method: 'GET',
-      headers,
-      proxy: api.proxy,
-      timeoutMs: 15_000
-    })
-    const count = Array.isArray(res.data?.data) ? res.data.data.length : 0
+    const models = await fetchAvailableModels(settings, 'api')
     return {
       ok: true,
       latencyMs: Date.now() - t0,
-      message: `API 连通成功${api.proxy.enabled ? `（已走代理 ${api.proxy.url}）` : '（直连）'}${count ? `，可用模型 ${count} 个` : ''}`
+      message: `API 连通成功${api.proxy.enabled ? `（已走代理 ${api.proxy.url}）` : '（直连）'}${models.length ? `，可用模型 ${models.length} 个` : ''}`,
+      models
     }
   } catch (err) {
     // 某些中转站不开放 /models，回退做一个极小 token 的 /chat/completions 探测
