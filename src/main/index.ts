@@ -2,6 +2,7 @@ import { app, BrowserWindow, clipboard, globalShortcut, ipcMain, nativeImage, sa
 import fs from 'fs'
 import path from 'path'
 import type { AppSettings, MasteryLevel, SendMentorPayload, StampCategory, StudyRecord, SubjectId } from '../shared/types'
+import { resolvePenButtons } from '../shared/penButton'
 import { VaultStore, type CanvasStatePatch, type SecretCodec } from './vault/vaultStore'
 import { MentorService } from './ai/mentorService'
 import { generateCustomStampWithApi, type StampGenMessage } from './ai/stampGenerator'
@@ -228,6 +229,7 @@ function registerIpcHandlers(): void {
     const saved = vault.saveSettings(settings)
     registerCaptureShortcut(saved.canvas.captureShortcut)
     registerFloatBallShortcut(saved.canvas.floatBallShortcut || 'Alt+M')
+    overlay.updatePenButtons(resolvePenButtons(saved.canvas))
     return saved
   })
   ipcMain.handle('cwk:toggle-float-ball', () => {

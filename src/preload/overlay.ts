@@ -19,6 +19,14 @@ contextBridge.exposeInMainWorld('cwkOverlay', {
     ipcRenderer.on('cwk:ball-state', h)
     return () => ipcRenderer.removeListener('cwk:ball-state', h)
   },
+  onBallPenButtons: (cb: (bindings: { rightButton: string; eraserButton: string; middleButton: string }) => void) => {
+    const h = (
+      _e: Electron.IpcRendererEvent,
+      bindings: { rightButton: string; eraserButton: string; middleButton: string }
+    ) => cb(bindings)
+    ipcRenderer.on('cwk:ball-pen-buttons', h)
+    return () => ipcRenderer.removeListener('cwk:ball-pen-buttons', h)
+  },
   ballMove: (dx: number, dy: number) => ipcRenderer.send('cwk:ball-move', dx, dy),
   ballLeftClick: () => ipcRenderer.send('cwk:ball-left-click'),
   ballRightClick: () => ipcRenderer.send('cwk:ball-right-click'),

@@ -1,6 +1,7 @@
 import { BrowserWindow, desktopCapturer, ipcMain, screen } from 'electron'
 import path from 'path'
-import type { GalleryItem, SubjectId } from '../shared/types'
+import type { GalleryItem, PenButtonBindings, SubjectId } from '../shared/types'
+import { resolvePenButtons } from '../shared/penButton'
 import type { VaultStore } from './vault/vaultStore'
 import { logger } from './logger'
 
@@ -44,6 +45,12 @@ export class FloatingOverlayManager {
         subjectId,
         subjectName
       })
+    }
+  }
+
+  updatePenButtons(bindings: PenButtonBindings): void {
+    if (this.ballWin && !this.ballWin.isDestroyed()) {
+      this.ballWin.webContents.send('cwk:ball-pen-buttons', bindings)
     }
   }
 
@@ -246,6 +253,8 @@ export class FloatingOverlayManager {
       if (this.ballWin === win) this.ballWin = null
     })
 
+    const initPenButtons = JSON.stringify(resolvePenButtons(this.vault.getSettings().canvas))
+
     const html = `<!doctype html>
 <html>
 <head>
@@ -253,11 +262,11 @@ export class FloatingOverlayManager {
 <style>
   html, body {
     margin: 0; padding: 0; width: 100vw; height: 100vh;
-    overflow: hidden; background: transparent; user-select: none;
+    overflow: hidden; background: transparent; user-select: none; touch-action: none;
     display: flex; align-items: center; justify-content: center;
   }
   #ball {
-    width: 52px; height: 52px; border-radius: 999px;
+    width: 52px; height: 52px; border-radius: 999px; touch-action: none;
     background: linear-gradient(145deg, rgba(15, 23, 42, 0.92), rgba(30, 41, 59, 0.92));
     border: 1.5px solid rgba(56, 189, 248, 0.55);
     box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255,255,255,0.18);
@@ -273,7 +282,7 @@ export class FloatingOverlayManager {
 </style>
 </head>
 <body>
-  <div id="ball" title="左键：打开全屏透明画布 | 右键：退出绘画并自动保存 | 中键：回到主界面 | 拖拽：移动">
+  <div id="ball" title="左键：打开全屏透明画布 | 右键：退出绘画并自动保存 | 中键/笔移动键：回到主界面 | 拖拽：移动">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <path d="M12 19l7-7 3 3-7 7-3-3z"/>
       <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/>
@@ -284,33 +293,70 @@ export class FloatingOverlayManager {
   <script>
     const bridge = window.cwkOverlay;
     const ball = document.getElementById('ball');
-    let down = false, moved = false, lastX = 0, lastY = 0;
+    let penButtons = ${initPenButtons};
+    let isDrawing = false;
+    let down = false, moved = false, activePointerId = -1, lastX = 0, lastY = 0;
 
     bridge.onBallState((drawing) => {
-      ball.classList.toggle('drawing', Boolean(drawing));
+      isDrawing = Boolean(drawing);
+      ball.classList.toggle('drawing', isDrawing);
     });
 
-    ball.addEventListener('mousedown', (e) => {
-      if (e.button === 1) {
-        e.preventDefault();
-        bridge.ballMiddleClick();
-        return;
+    if (typeof bridge.onBallPenButtons === 'function') {
+      bridge.onBallPenButtons((b) => {
+        if (b) penButtons = b;
+      });
+    }
+
+    ball.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'pen') {
+        const isEraser = e.button === 5 || (e.buttons & 32) !== 0;
+        const isRight = e.button === 2 || (e.buttons & 2) !== 0;
+        const isMiddle = e.button === 1 || (e.buttons & 4) !== 0;
+        let mapped = null;
+        if (isEraser) mapped = penButtons.eraserButton;
+        else if (isRight) mapped = penButtons.rightButton;
+        else if (isMiddle) mapped = penButtons.middleButton;
+
+        if (mapped === 'pan') {
+          e.preventDefault();
+          if (isDrawing && !isEraser && isRight) {
+            bridge.ballRightClick();
+          } else {
+            bridge.ballMiddleClick();
+          }
+          return;
+        }
+        if (isRight) {
+          e.preventDefault();
+          bridge.ballRightClick();
+          return;
+        }
+      } else {
+        if (e.button === 1) {
+          e.preventDefault();
+          bridge.ballMiddleClick();
+          return;
+        }
+        if (e.button === 2) {
+          e.preventDefault();
+          bridge.ballRightClick();
+          return;
+        }
       }
-      if (e.button === 2) {
-        e.preventDefault();
-        bridge.ballRightClick();
-        return;
-      }
+
       if (e.button === 0) {
         down = true;
         moved = false;
+        activePointerId = e.pointerId;
         lastX = e.screenX;
         lastY = e.screenY;
+        try { ball.setPointerCapture(e.pointerId); } catch {}
       }
     });
 
-    window.addEventListener('mousemove', (e) => {
-      if (!down) return;
+    ball.addEventListener('pointermove', (e) => {
+      if (!down || e.pointerId !== activePointerId) return;
       const dx = e.screenX - lastX;
       const dy = e.screenY - lastY;
       if (Math.abs(dx) > 2 || Math.abs(dy) > 2) moved = true;
@@ -321,13 +367,18 @@ export class FloatingOverlayManager {
       }
     });
 
-    window.addEventListener('mouseup', (e) => {
-      if (!down) return;
+    const endDrag = (e) => {
+      if (!down || e.pointerId !== activePointerId) return;
       down = false;
+      activePointerId = -1;
+      try { ball.releasePointerCapture(e.pointerId); } catch {}
       if (!moved && e.button === 0) {
         bridge.ballLeftClick();
       }
-    });
+    };
+
+    ball.addEventListener('pointerup', endDrag);
+    ball.addEventListener('pointercancel', endDrag);
 
     window.addEventListener('contextmenu', (e) => e.preventDefault());
     window.addEventListener('auxclick', (e) => { if (e.button === 1) e.preventDefault(); });

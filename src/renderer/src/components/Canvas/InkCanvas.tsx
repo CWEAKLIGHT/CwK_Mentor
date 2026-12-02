@@ -20,7 +20,8 @@ import {
   ZoomIn,
   ZoomOut
 } from 'lucide-react'
-import type { CanvasStamp, PenSideButtonAction, Stroke, StrokePoint } from '../../../../shared/types'
+import type { CanvasStamp, Stroke, StrokePoint } from '../../../../shared/types'
+import { getPenMappedAction, resolvePenButtons } from '../../../../shared/penButton'
 import { useAppStore } from '../../store/useAppStore'
 import { drawStampSymbol, getStampHitRadius } from './circuitSymbols'
 import { MarkdownMath } from './MarkdownMath'
@@ -756,19 +757,8 @@ export const InkCanvas: React.FC = () => {
     }
 
     // 3. 解析数位板三键独立映射（Windows Ink 橡皮键 / 右键 / 中键）
-    const bindings = settings.canvas.penButtons || {
-      rightButton: settings.canvas.sideButtonAction || 'eraser',
-      eraserButton: 'pan',
-      middleButton: 'pan'
-    }
-    const isPenEraserBtn = e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) !== 0)
-    const isRightBtn = e.button === 2 || (e.pointerType === 'pen' && e.buttons === 2)
-    const isMiddleBtn = e.button === 1
-
-    let mappedAction: PenSideButtonAction | null = null
-    if (isPenEraserBtn) mappedAction = bindings.eraserButton
-    else if (isRightBtn) mappedAction = bindings.rightButton
-    else if (isMiddleBtn) mappedAction = bindings.middleButton
+    const bindings = resolvePenButtons(settings.canvas)
+    const mappedAction = getPenMappedAction(e, bindings)
 
     if (mappedAction === 'undo') {
       undo()

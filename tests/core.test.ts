@@ -18,6 +18,7 @@ import { AcpClientManager, evaluateAcpPermissionRequest } from '../src/main/ai/a
 import { compactRecordMessages, findInvalidMessageIds } from '../src/main/ai/conversationTools'
 import { MentorService } from '../src/main/ai/mentorService'
 import { sanitizeSvgMarkup } from '../src/shared/svgSanitize'
+import { resolvePenButtons, shouldToggleFloatBallFromSidebar } from '../src/shared/penButton'
 
 const tempDirs: string[] = []
 function makeTempVault(): VaultStore {
@@ -564,5 +565,35 @@ describe('工程可靠性与安全加固回归测试', () => {
     } finally {
       mockApi.close()
     }
+  })
+
+  it('右侧导师栏支持鼠标中键与数位板移动键 (pan) 快捷切换悬浮球', () => {
+    const defaultBindings = resolvePenButtons(createDefaultSettings().canvas)
+    // 默认：eraserButton=pan, middleButton=pan, rightButton=eraser
+    expect(shouldToggleFloatBallFromSidebar({ pointerType: 'mouse', button: 1, buttons: 4 }, defaultBindings)).toBe(
+      true
+    )
+    expect(shouldToggleFloatBallFromSidebar({ pointerType: 'mouse', button: 0, buttons: 1 }, defaultBindings)).toBe(
+      false
+    )
+    expect(shouldToggleFloatBallFromSidebar({ pointerType: 'mouse', button: 2, buttons: 2 }, defaultBindings)).toBe(
+      false
+    )
+    // 数位板笔：橡皮键/中键绑为 pan 时触发，右键绑为 eraser 时不触发
+    expect(shouldToggleFloatBallFromSidebar({ pointerType: 'pen', button: 5, buttons: 32 }, defaultBindings)).toBe(true)
+    expect(shouldToggleFloatBallFromSidebar({ pointerType: 'pen', button: 0, buttons: 33 }, defaultBindings)).toBe(true)
+    expect(shouldToggleFloatBallFromSidebar({ pointerType: 'pen', button: 1, buttons: 4 }, defaultBindings)).toBe(true)
+    expect(shouldToggleFloatBallFromSidebar({ pointerType: 'pen', button: 2, buttons: 2 }, defaultBindings)).toBe(false)
+    expect(shouldToggleFloatBallFromSidebar({ pointerType: 'pen', button: 0, buttons: 1 }, defaultBindings)).toBe(false)
+
+    // 当用户把笔的右键改成 pan、橡皮键改成 eraser 时自动跟随设置
+    const customBindings = resolvePenButtons({
+      penButtons: { rightButton: 'pan', eraserButton: 'eraser', middleButton: 'undo' }
+    })
+    expect(shouldToggleFloatBallFromSidebar({ pointerType: 'pen', button: 2, buttons: 2 }, customBindings)).toBe(true)
+    expect(shouldToggleFloatBallFromSidebar({ pointerType: 'pen', button: 5, buttons: 32 }, customBindings)).toBe(false)
+    expect(shouldToggleFloatBallFromSidebar({ pointerType: 'pen', button: 1, buttons: 4 }, customBindings)).toBe(false)
+    // 鼠标中键依然生效
+    expect(shouldToggleFloatBallFromSidebar({ pointerType: 'mouse', button: 1, buttons: 4 }, customBindings)).toBe(true)
   })
 })

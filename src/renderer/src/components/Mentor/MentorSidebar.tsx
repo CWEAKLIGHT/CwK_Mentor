@@ -25,6 +25,7 @@ import {
   X
 } from 'lucide-react'
 import type { MentorActionMode, ToolEventBadge } from '../../../../shared/types'
+import { resolvePenButtons, shouldToggleFloatBallFromSidebar } from '../../../../shared/penButton'
 import { useAppStore } from '../../store/useAppStore'
 import { MarkdownMath } from '../Canvas/MarkdownMath'
 
@@ -69,6 +70,8 @@ export const MentorSidebar: React.FC = () => {
   const [sidebarWidth, setSidebarWidth] = useState(settings.canvas.mentorWidth || 430)
   const [inputHeight, setInputHeight] = useState(112)
   const listRef = useRef<HTMLDivElement>(null)
+  const lastFloatToggleAtRef = useRef(0)
+  const suppressContextMenuUntilRef = useRef(0)
 
   useEffect(() => {
     if (settings.canvas.mentorWidth) {
@@ -115,6 +118,7 @@ export const MentorSidebar: React.FC = () => {
 
   // 拖拽左侧边栏调宽
   const startWidthResize = (e: React.PointerEvent) => {
+    if (e.button !== 0) return
     e.preventDefault()
     const startX = e.clientX
     const startW = sidebarWidth
@@ -141,6 +145,7 @@ export const MentorSidebar: React.FC = () => {
 
   // 拖拽输入区顶部调高
   const startInputResize = (e: React.PointerEvent) => {
+    if (e.button !== 0) return
     e.preventDefault()
     const startY = e.clientY
     const startH = inputHeight
@@ -240,8 +245,49 @@ export const MentorSidebar: React.FC = () => {
     )
   }
 
+  // 在右侧 AI 导师区域内：鼠标中键 或 数位板「移动画布 (pan)」按键 → 快捷切换悬浮球
+  const handleSidebarPointerDownCapture = (e: React.PointerEvent<HTMLElement>) => {
+    const bindings = resolvePenButtons(settings.canvas)
+    if (!shouldToggleFloatBallFromSidebar(e, bindings)) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (e.button === 2 || (e.buttons & 2) !== 0) {
+      suppressContextMenuUntilRef.current = Date.now() + 500
+    }
+    const now = Date.now()
+    if (now - lastFloatToggleAtRef.current < 260) return
+    lastFloatToggleAtRef.current = now
+    setModelPickerOpen(false)
+    void window.cwk.toggleFloatBall()
+  }
+
+  const handleSidebarMouseDownCapture = (e: React.MouseEvent<HTMLElement>) => {
+    // 阻止 Chromium 默认的中键自动滚屏（autoscroll）图标闪出
+    if (e.button === 1) {
+      e.preventDefault()
+    }
+  }
+
+  const handleSidebarAuxClickCapture = (e: React.MouseEvent<HTMLElement>) => {
+    if (e.button === 1) {
+      e.preventDefault()
+      e.stopPropagation()
+    }
+  }
+
+  const handleSidebarContextMenuCapture = (e: React.MouseEvent<HTMLElement>) => {
+    if (Date.now() < suppressContextMenuUntilRef.current) {
+      e.preventDefault()
+      e.stopPropagation()
+    }
+  }
+
   return (
     <aside
+      onPointerDownCapture={handleSidebarPointerDownCapture}
+      onMouseDownCapture={handleSidebarMouseDownCapture}
+      onAuxClickCapture={handleSidebarAuxClickCapture}
+      onContextMenuCapture={handleSidebarContextMenuCapture}
       className="relative h-full border-l flex flex-col shrink-0"
       style={{
         width: `${sidebarWidth}px`,
