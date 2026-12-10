@@ -14,6 +14,7 @@ import {
   Loader2,
   AlertCircle,
   Images,
+  ImagePlus,
   Minimize2,
   RotateCw,
   Trash2,
@@ -52,6 +53,7 @@ export const MentorSidebar: React.FC = () => {
   const setActiveModal = useAppStore((s) => s.setActiveModal)
   const pinCardToCanvas = useAppStore((s) => s.pinCardToCanvas)
   const addProblemImage = useAppStore((s) => s.addProblemImage)
+  const addCanvasImage = useAppStore((s) => s.addCanvasImage)
   const setPendingDraftImage = useAppStore((s) => s.setPendingDraftImage)
   const removePendingAttachment = useAppStore((s) => s.removePendingAttachment)
   const openRecord = useAppStore((s) => s.openRecord)
@@ -743,6 +745,15 @@ export const MentorSidebar: React.FC = () => {
           >
             <img src={pendingDraftImage.dataUrl} alt="" className="w-10 h-8 object-cover rounded" />
             <span className="truncate flex-1 opacity-80">{pendingDraftImage.label}</span>
+            <button
+              type="button"
+              onClick={() => void addCanvasImage(pendingDraftImage.dataUrl, pendingDraftImage.label)}
+              className="flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25 font-medium shrink-0"
+              title="将此图片放置到画布上当题目对照/圈画"
+            >
+              <ImagePlus className="w-3 h-3" />
+              <span>放置</span>
+            </button>
             <button onClick={() => setPendingDraftImage(null)} className="opacity-60 hover:opacity-100">
               <X className="w-3.5 h-3.5" />
             </button>
@@ -754,17 +765,30 @@ export const MentorSidebar: React.FC = () => {
             {pendingAttachments.map((att, idx) => (
               <div
                 key={idx}
-                className="relative shrink-0 rounded-lg border overflow-hidden group"
-                style={{ borderColor: 'var(--border-subtle)' }}
+                className="relative shrink-0 rounded-xl border overflow-hidden group flex flex-col"
+                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
                 title={att.label}
               >
-                <img src={att.dataUrl} alt={att.label} className="w-14 h-10 object-cover block" />
+                <div className="relative">
+                  <img src={att.dataUrl} alt={att.label} className="w-20 h-12 object-cover block" />
+                  <button
+                    type="button"
+                    onClick={() => removePendingAttachment(idx)}
+                    className="absolute top-0.5 right-0.5 p-0.5 rounded-full bg-black/65 text-white opacity-80 hover:opacity-100"
+                    title="移除附件"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </div>
                 <button
-                  onClick={() => removePendingAttachment(idx)}
-                  className="absolute top-0.5 right-0.5 p-0.5 rounded-full bg-black/65 text-white opacity-80 hover:opacity-100"
-                  title="移除附件"
+                  type="button"
+                  onClick={() => void addCanvasImage(att.dataUrl, att.label)}
+                  className="w-full py-0.5 px-1.5 flex items-center justify-center gap-1 text-[10px] font-medium bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25 border-t transition"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                  title="把这张图片放大放置到画布上当题目"
                 >
-                  <X className="w-2.5 h-2.5" />
+                  <ImagePlus className="w-2.5 h-2.5" />
+                  <span>放置画布</span>
                 </button>
               </div>
             ))}

@@ -20,7 +20,7 @@ import {
   ZoomIn,
   ZoomOut
 } from 'lucide-react'
-import type { CanvasStamp, Stroke, StrokePoint } from '../../../../shared/types'
+import type { CanvasImageItem, CanvasStamp, Stroke, StrokePoint } from '../../../../shared/types'
 import { getPenMappedAction, resolvePenButtons } from '../../../../shared/penButton'
 import { useAppStore } from '../../store/useAppStore'
 import { drawStampSymbol, getStampHitRadius } from './circuitSymbols'
@@ -132,6 +132,8 @@ export const InkCanvas: React.FC = () => {
   const scalePendingStamp = useAppStore((s) => s.scalePendingStamp)
   const updateCanvasStamp = useAppStore((s) => s.updateCanvasStamp)
   const deleteCanvasStamp = useAppStore((s) => s.deleteCanvasStamp)
+  const updateCanvasImage = useAppStore((s) => s.updateCanvasImage)
+  const removeCanvasImage = useAppStore((s) => s.removeCanvasImage)
   const pushUndoSnapshot = useAppStore((s) => s.pushUndoSnapshot)
   const undo = useAppStore((s) => s.undo)
   const redo = useAppStore((s) => s.redo)
@@ -158,13 +160,14 @@ export const InkCanvas: React.FC = () => {
   const [hoverWorld, setHoverWorld] = useState<{ x: number; y: number } | null>(null)
   const [selectedRegion, setSelectedRegion] = useState<RegionRect | null>(null)
   const [selectedStampId, setSelectedStampId] = useState<string | null>(null)
+  const [selectedImageId, setSelectedImageId] = useState<string | null>(null)
   const [penPopoverOpen, setPenPopoverOpen] = useState(false)
   const [cursorVisible, setCursorVisible] = useState(false)
 
   // 实时交互 refs（零延迟绘制，不阻塞 React render）
   const activeStrokeRef = useRef<Stroke | null>(null)
   const interactionRef = useRef<{
-    mode: 'none' | 'draw' | 'erase' | 'pan' | 'select' | 'drag_stamp'
+    mode: 'none' | 'draw' | 'erase' | 'pan' | 'select' | 'drag_stamp' | 'drag_image'
     pointerId: number
     startScreenX: number
     startScreenY: number
@@ -173,6 +176,8 @@ export const InkCanvas: React.FC = () => {
     regionStartWorld?: { x: number; y: number }
     dragStampId?: string
     dragStampOrigin?: { x: number; y: number }
+    dragImageId?: string
+    dragImageOrigin?: { x: number; y: number }
     erasedSomething?: boolean
   }>({
     mode: 'none',
@@ -356,9 +361,16 @@ export const InkCanvas: React.FC = () => {
       const img = imageElementsRef.current.get(ci.assetName)
       if (img) {
         ctx.drawImage(img, ci.x, ci.y, ci.width, ci.height)
-        ctx.strokeStyle = isInkTheme ? 'rgba(255,255,255,0.15)' : 'rgba(15,23,42,0.15)'
-        ctx.lineWidth = 1 / viewport.scale
+        const isSel = ci.id === selectedImageId
+        ctx.strokeStyle = isSel
+          ? '#0ea5e9'
+          : isInkTheme
+            ? 'rgba(255,255,255,0.18)'
+            : 'rgba(15,23,42,0.18)'
+        ctx.lineWidth = (isSel ? 2 : 1) / viewport.scale
+        if (isSel) ctx.setLineDash([6 / viewport.scale, 4 / viewport.scale])
         ctx.strokeRect(ci.x, ci.y, ci.width, ci.height)
+        if (isSel) ctx.setLineDash([])
       }
     }
 
@@ -402,7 +414,7 @@ export const InkCanvas: React.FC = () => {
 
     ctx.restore()
     presentFrame()
-  }, [activeRecord, settings.canvas.grid, settings.canvas.pressureSensitivity, viewport, showAnnotations, isInkTheme, presentFrame])
+  }, [activeRecord, settings.canvas.grid, settings.canvas.pressureSensitivity, viewport, showAnnotations, isInkTheme, selectedImageId, presentFrame])
 
   // 预加载画布贴图
   useEffect(() => {
@@ -496,9 +508,15 @@ export const InkCanvas: React.FC = () => {
         e.preventDefault()
         deleteCanvasStamp(selectedStampId)
         setSelectedStampId(null)
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedImageId) {
+        e.preventDefault()
+        pushUndoSnapshot()
+        removeCanvasImage(selectedImageId)
+        setSelectedImageId(null)
       } else if (e.key === 'Escape') {
         if (selectedRegion) setSelectedRegion(null)
         if (selectedStampId) setSelectedStampId(null)
+        if (selectedImageId) setSelectedImageId(null)
         if (penPopoverOpen) setPenPopoverOpen(false)
         if (tool === 'stamp') setTool('pen')
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
@@ -524,9 +542,12 @@ export const InkCanvas: React.FC = () => {
     rotatePendingStamp,
     scalePendingStamp,
     selectedStampId,
+    selectedImageId,
     activeRecord,
     updateCanvasStamp,
     deleteCanvasStamp,
+    removeCanvasImage,
+    pushUndoSnapshot,
     selectedRegion,
     penPopoverOpen,
     tool,
@@ -706,6 +727,20 @@ export const InkCanvas: React.FC = () => {
     [activeRecord, showAnnotations]
   )
 
+  const findCanvasImageAtWorld = useCallback(
+    (wx: number, wy: number): CanvasImageItem | null => {
+      if (!activeRecord) return null
+      for (let i = activeRecord.canvasImages.length - 1; i >= 0; i--) {
+        const ci = activeRecord.canvasImages[i]
+        if (wx >= ci.x && wx <= ci.x + ci.width && wy >= ci.y && wy <= ci.y + ci.height) {
+          return ci
+        }
+      }
+      return null
+    },
+    [activeRecord]
+  )
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!activeRecord) return
     e.currentTarget.setPointerCapture(e.pointerId)
@@ -735,11 +770,12 @@ export const InkCanvas: React.FC = () => {
       return
     }
 
-    // 2. 在「抓手/编辑图元」模式下点击已有图元 → 选中并支持拖拽挪位/旋转/缩放/修改/删除
+    // 2. 在「抓手/编辑图元」模式下点击已有图元或画布题目图 → 选中并支持拖拽挪位/缩放/删除
     if (tool === 'pan' && e.button === 0 && !spacePressed) {
       const hit = findStampAtWorld(world.x, world.y)
       if (hit) {
         setSelectedStampId(hit.id)
+        setSelectedImageId(null)
         pushUndoSnapshot()
         interactionRef.current = {
           mode: 'drag_stamp',
@@ -753,7 +789,25 @@ export const InkCanvas: React.FC = () => {
         }
         return
       }
+      const hitImg = findCanvasImageAtWorld(world.x, world.y)
+      if (hitImg) {
+        setSelectedImageId(hitImg.id)
+        setSelectedStampId(null)
+        pushUndoSnapshot()
+        interactionRef.current = {
+          mode: 'drag_image',
+          pointerId: e.pointerId,
+          startScreenX: e.clientX,
+          startScreenY: e.clientY,
+          startViewX: viewport.x,
+          startViewY: viewport.y,
+          dragImageId: hitImg.id,
+          dragImageOrigin: { x: hitImg.x, y: hitImg.y }
+        }
+        return
+      }
       setSelectedStampId(null)
+      setSelectedImageId(null)
     }
 
     // 3. 解析数位板三键独立映射（Windows Ink 橡皮键 / 右键 / 中键）
@@ -810,6 +864,7 @@ export const InkCanvas: React.FC = () => {
     if (effectiveMode === 'draw') {
       if (selectedRegion) setSelectedRegion(null)
       if (selectedStampId) setSelectedStampId(null)
+      if (selectedImageId) setSelectedImageId(null)
       const isRed = tempRedPen || tool === 'red_pen'
       const pressure = e.pointerType === 'pen' ? Math.max(0.1, e.pressure || 0.5) : 0.5
       const firstPt: StrokePoint = { x: world.x, y: world.y, pressure, t: Date.now() }
@@ -851,6 +906,16 @@ export const InkCanvas: React.FC = () => {
       updateCanvasStamp(inter.dragStampId, {
         x: inter.dragStampOrigin.x + dx,
         y: inter.dragStampOrigin.y + dy
+      })
+      return
+    }
+
+    if (inter.mode === 'drag_image' && inter.dragImageId && inter.dragImageOrigin) {
+      const dx = (e.clientX - inter.startScreenX) / viewport.scale
+      const dy = (e.clientY - inter.startScreenY) / viewport.scale
+      updateCanvasImage(inter.dragImageId, {
+        x: Math.round(inter.dragImageOrigin.x + dx),
+        y: Math.round(inter.dragImageOrigin.y + dy)
       })
       return
     }
@@ -1290,6 +1355,132 @@ export const InkCanvas: React.FC = () => {
           </div>
         )
       })()}
+
+      {/* 画布题目图专属操作手柄（始终可见、位于图片外侧不挡书写：拖动 / 缩放 / 删除） */}
+      {activeRecord?.canvasImages.map((ci) => {
+        const screenX = ci.x * viewport.scale + viewport.x
+        const screenY = ci.y * viewport.scale + viewport.y
+        const screenW = ci.width * viewport.scale
+        const screenH = ci.height * viewport.scale
+        const scaleImg = (factor: number) => {
+          pushUndoSnapshot()
+          const nextW = Math.max(120, Math.min(1600, Math.round(ci.width * factor)))
+          const ratio = ci.height / Math.max(1, ci.width)
+          const nextH = Math.max(80, Math.round(nextW * ratio))
+          updateCanvasImage(ci.id, { width: nextW, height: nextH })
+        }
+        const startHandleDrag = (e: React.PointerEvent) => {
+          e.stopPropagation()
+          setSelectedImageId(ci.id)
+          pushUndoSnapshot()
+          const sx = e.clientX
+          const sy = e.clientY
+          const ox = ci.x
+          const oy = ci.y
+          const sc = viewport.scale
+          const onMove = (ev: PointerEvent) => {
+            updateCanvasImage(ci.id, {
+              x: Math.round(ox + (ev.clientX - sx) / sc),
+              y: Math.round(oy + (ev.clientY - sy) / sc)
+            })
+          }
+          const onUp = () => {
+            window.removeEventListener('pointermove', onMove)
+            window.removeEventListener('pointerup', onUp)
+          }
+          window.addEventListener('pointermove', onMove)
+          window.addEventListener('pointerup', onUp)
+        }
+        const startCornerResize = (e: React.PointerEvent) => {
+          e.stopPropagation()
+          setSelectedImageId(ci.id)
+          pushUndoSnapshot()
+          const sx = e.clientX
+          const ow = ci.width
+          const aspect = ci.height / Math.max(1, ci.width)
+          const sc = viewport.scale
+          const onMove = (ev: PointerEvent) => {
+            const nextW = Math.max(120, Math.min(1600, Math.round(ow + (ev.clientX - sx) / sc)))
+            const nextH = Math.max(80, Math.round(nextW * aspect))
+            updateCanvasImage(ci.id, { width: nextW, height: nextH })
+          }
+          const onUp = () => {
+            window.removeEventListener('pointermove', onMove)
+            window.removeEventListener('pointerup', onUp)
+          }
+          window.addEventListener('pointermove', onMove)
+          window.addEventListener('pointerup', onUp)
+        }
+        return (
+          <React.Fragment key={ci.id}>
+            {/* 图片顶部外侧迷你控制条（拖动 / 放大 / 缩小 / 删除） */}
+            <div
+              className="absolute z-20 flex items-center gap-1 px-2 py-0.5 rounded-t-xl rounded-b-md border shadow-sm backdrop-blur-sm text-[11px] select-none"
+              style={{
+                left: screenX,
+                top: screenY - 28,
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: selectedImageId === ci.id ? '#0ea5e9' : 'var(--border-subtle)',
+                color: 'var(--text-primary)'
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <span
+                onPointerDown={startHandleDrag}
+                className="cursor-move flex items-center gap-1 pr-1 font-medium opacity-80 hover:opacity-100 max-w-[130px] truncate"
+                title="按住拖动题目图片位置"
+              >
+                <span>⋮⋮</span>
+                <span className="truncate">{ci.caption || '题目图片'}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => scaleImg(1.18)}
+                className="p-0.5 rounded hover:bg-slate-500/15"
+                title="放大图片"
+              >
+                <ZoomIn className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => scaleImg(0.85)}
+                className="p-0.5 rounded hover:bg-slate-500/15"
+                title="缩小图片"
+              >
+                <ZoomOut className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  pushUndoSnapshot()
+                  removeCanvasImage(ci.id)
+                  if (selectedImageId === ci.id) setSelectedImageId(null)
+                }}
+                className="p-0.5 rounded hover:bg-rose-500/20 text-rose-500 flex items-center gap-0.5 font-medium"
+                title="删除此画布图片（支持 Ctrl+Z 撤销）"
+              >
+                <Trash2 className="w-3 h-3" />
+              </button>
+            </div>
+
+            {/* 右下角等比拖拽缩放小角标 */}
+            <div
+              onPointerDown={startCornerResize}
+              className="absolute z-20 w-4 h-4 rounded-full border shadow-sm flex items-center justify-center cursor-nwse-resize text-[9px] select-none opacity-75 hover:opacity-100 hover:scale-110 transition"
+              style={{
+                left: screenX + screenW - 8,
+                top: screenY + screenH - 8,
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: '#0ea5e9',
+                color: '#0ea5e9'
+              }}
+              title="按住右下角拖拽等比缩放图片"
+            >
+              ↘
+            </div>
+          </React.Fragment>
+        )
+      })}
 
       {/* 电路/数学/AI 图元放置中提示条 */}
       {tool === 'stamp' && pendingStamp && (

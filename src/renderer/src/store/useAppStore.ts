@@ -5,6 +5,7 @@ import {
   type ActivityCalendarMap,
   type AppSettings,
   type BuiltinStampKind,
+  type CanvasImageItem,
   type CanvasLayer,
   type CanvasStamp,
   type CustomStampDef,
@@ -134,6 +135,8 @@ interface AppState {
   addProblemImage(dataUrl: string, caption?: string): Promise<void>
   removeProblemImage(id: string): void
   addCanvasImage(dataUrl: string, caption?: string): Promise<void>
+  updateCanvasImage(id: string, patch: Partial<Pick<CanvasImageItem, 'x' | 'y' | 'width' | 'height' | 'caption'>>): void
+  removeCanvasImage(id: string): void
   pinCardToCanvas(title: string, markdown: string): void
   updatePinnedCardPos(id: string, x: number, y: number): void
   removePinnedCard(id: string): void
@@ -673,17 +676,41 @@ export const useAppStore = create<AppState>((set, get) => ({
   addCanvasImage: async (dataUrl, caption) => {
     const assetName = await window.cwk.saveAsset(dataUrl, 'plot')
     set((s) => ({ assetCache: putAssetCacheLru(s.assetCache, assetName, dataUrl) }))
+
+    // Measure natural dimensions so pasted/problem images keep exact aspect ratio at a readable size
+    const { width, height } = await new Promise<{ width: number; height: number }>((resolve) => {
+      const img = new Image()
+      img.onload = () => {
+        const nw = img.naturalWidth || 480
+        const nh = img.naturalHeight || 320
+        const maxW = 540
+        const maxH = 420
+        const minW = 240
+        const ratio = Math.min(maxW / nw, maxH / nh, 1)
+        let w = Math.round(nw * ratio)
+        let h = Math.round(nh * ratio)
+        if (w < minW && nw < minW) {
+          const up = Math.min(minW / nw, maxH / nh)
+          w = Math.round(nw * up)
+          h = Math.round(nh * up)
+        }
+        resolve({ width: Math.max(120, w), height: Math.max(80, h) })
+      }
+      img.onerror = () => resolve({ width: 440, height: 280 })
+      img.src = dataUrl
+    })
+
     get().mutateActiveRecord(
       (r) => ({
         ...r,
         canvasImages: [
           ...r.canvasImages,
           {
-            id: `cimg_${Date.now().toString(36)}`,
-            x: 80 + r.canvasImages.length * 24,
-            y: 120 + r.canvasImages.length * 24,
-            width: 340,
-            height: 220,
+            id: `cimg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+            x: 72 + (r.canvasImages.length % 5) * 28,
+            y: 92 + (r.canvasImages.length % 5) * 28,
+            width,
+            height,
             assetName,
             caption
           }
@@ -691,7 +718,27 @@ export const useAppStore = create<AppState>((set, get) => ({
       }),
       true
     )
-    get().showToast('图像已贴到画板')
+    get().showToast('图片已放置到画布（顶部手柄可拖动 / 缩放 / 删除）')
+  },
+
+  updateCanvasImage: (id, patch) => {
+    get().mutateActiveRecord(
+      (r) => ({
+        ...r,
+        canvasImages: r.canvasImages.map((ci) => (ci.id === id ? { ...ci, ...patch } : ci))
+      }),
+      true
+    )
+  },
+
+  removeCanvasImage: (id) => {
+    get().mutateActiveRecord(
+      (r) => ({
+        ...r,
+        canvasImages: r.canvasImages.filter((ci) => ci.id !== id)
+      }),
+      true
+    )
   },
 
   pinCardToCanvas: (title, markdown) => {

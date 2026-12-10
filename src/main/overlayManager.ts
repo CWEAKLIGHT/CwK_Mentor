@@ -10,6 +10,7 @@ interface OverlaySaveRequest {
   bgTintRgba: string
   hasStrokes: boolean
   closeAfter: boolean
+  frozenBgDataUrl?: string | null
 }
 
 /**
@@ -30,6 +31,7 @@ export class FloatingOverlayManager {
   private isSaving = false
   private saveSafetyTimer: ReturnType<typeof setTimeout> | null = null
   private pendingExitResolve: (() => void) | null = null
+  private ballDragTimer: ReturnType<typeof setInterval> | null = null
 
   constructor(vault: VaultStore, getMainWindow: () => BrowserWindow | null) {
     this.vault = vault
@@ -70,11 +72,63 @@ export class FloatingOverlayManager {
     }
   }
 
+  private stopBallDragLoop(): void {
+    if (this.ballDragTimer) {
+      clearInterval(this.ballDragTimer)
+      this.ballDragTimer = null
+    }
+  }
+
+  private startBallDragLoop(): void {
+    this.stopBallDragLoop()
+    if (!this.ballWin || this.ballWin.isDestroyed()) return
+
+    const startCursor = screen.getCursorScreenPoint()
+    const startBounds = this.ballWin.getBounds()
+    const offsetX = startCursor.x - startBounds.x
+    const offsetY = startCursor.y - startBounds.y
+    let lastX = startBounds.x
+    let lastY = startBounds.y
+
+    this.ballDragTimer = setInterval(() => {
+      if (!this.ballWin || this.ballWin.isDestroyed()) {
+        this.stopBallDragLoop()
+        return
+      }
+      const cur = screen.getCursorScreenPoint()
+      const nextX = Math.round(cur.x - offsetX)
+      const nextY = Math.round(cur.y - offsetY)
+      if (nextX !== lastX || nextY !== lastY) {
+        lastX = nextX
+        lastY = nextY
+        this.ballWin.setBounds({
+          x: nextX,
+          y: nextY,
+          width: startBounds.width,
+          height: startBounds.height
+        })
+      }
+    }, 8)
+  }
+
   private registerIpc(): void {
     ipcMain.on('cwk:ball-move', (_ev, dx: number, dy: number) => {
       if (!this.ballWin || this.ballWin.isDestroyed()) return
-      const [bx, by] = this.ballWin.getPosition()
-      this.ballWin.setPosition(Math.round(bx + dx), Math.round(by + dy))
+      const b = this.ballWin.getBounds()
+      this.ballWin.setBounds({
+        x: Math.round(b.x + dx),
+        y: Math.round(b.y + dy),
+        width: b.width,
+        height: b.height
+      })
+    })
+
+    ipcMain.on('cwk:ball-drag-start', () => {
+      this.startBallDragLoop()
+    })
+
+    ipcMain.on('cwk:ball-drag-end', () => {
+      this.stopBallDragLoop()
     })
 
     ipcMain.on('cwk:ball-left-click', () => {
@@ -93,6 +147,10 @@ export class FloatingOverlayManager {
 
     ipcMain.on('cwk:overlay-save-submit', (_ev, req: OverlaySaveRequest) => {
       void this.handleSaveComposite(req)
+    })
+
+    ipcMain.handle('cwk:overlay-freeze-frame', async () => {
+      return this.captureUnderlyingDisplay()
     })
 
     ipcMain.on(
@@ -204,6 +262,7 @@ export class FloatingOverlayManager {
   }
 
   destroyAll(): void {
+    this.stopBallDragLoop()
     this.clearSaveLock()
     this.settlePendingExit()
     this.closeTransparentCanvas()
@@ -231,8 +290,10 @@ export class FloatingOverlayManager {
       y: initY,
       width: ballSize,
       height: ballSize,
+      type: 'toolbar',
       frame: false,
       transparent: true,
+      backgroundColor: '#00000000',
       alwaysOnTop: true,
       skipTaskbar: true,
       resizable: false,
@@ -244,12 +305,14 @@ export class FloatingOverlayManager {
         preload: path.join(__dirname, '../preload/overlay.js'),
         nodeIntegration: false,
         contextIsolation: true,
-        sandbox: false
+        sandbox: false,
+        backgroundThrottling: false
       }
     })
 
     win.setAlwaysOnTop(true, 'screen-saver')
     win.on('closed', () => {
+      this.stopBallDragLoop()
       if (this.ballWin === win) this.ballWin = null
     })
 
@@ -274,6 +337,7 @@ export class FloatingOverlayManager {
     cursor: pointer; transition: transform 120ms ease, border-color 150ms ease, box-shadow 150ms ease;
   }
   #ball:hover { transform: scale(1.06); border-color: rgba(56, 189, 248, 0.95); }
+  #ball.dragging { transition: none !important; transform: scale(1.02) !important; cursor: grabbing; }
   #ball.drawing {
     border-color: #38bdf8;
     box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.28), 0 6px 18px rgba(0, 0, 0, 0.35);
@@ -357,13 +421,16 @@ export class FloatingOverlayManager {
 
     ball.addEventListener('pointermove', (e) => {
       if (!down || e.pointerId !== activePointerId) return;
-      const dx = e.screenX - lastX;
-      const dy = e.screenY - lastY;
-      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) moved = true;
-      if (moved) {
-        bridge.ballMove(dx, dy);
-        lastX = e.screenX;
-        lastY = e.screenY;
+      if (!moved) {
+        const dx = e.screenX - lastX;
+        const dy = e.screenY - lastY;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+          moved = true;
+          ball.classList.add('dragging');
+          if (typeof bridge.ballDragStart === 'function') {
+            bridge.ballDragStart();
+          }
+        }
       }
     });
 
@@ -371,14 +438,28 @@ export class FloatingOverlayManager {
       if (!down || e.pointerId !== activePointerId) return;
       down = false;
       activePointerId = -1;
+      ball.classList.remove('dragging');
       try { ball.releasePointerCapture(e.pointerId); } catch {}
-      if (!moved && e.button === 0) {
+      if (moved) {
+        if (typeof bridge.ballDragEnd === 'function') {
+          bridge.ballDragEnd();
+        }
+      } else if (e.button === 0) {
         bridge.ballLeftClick();
       }
     };
 
     ball.addEventListener('pointerup', endDrag);
     ball.addEventListener('pointercancel', endDrag);
+    window.addEventListener('blur', () => {
+      if (down && moved && typeof bridge.ballDragEnd === 'function') {
+        bridge.ballDragEnd();
+      }
+      down = false;
+      moved = false;
+      activePointerId = -1;
+      ball.classList.remove('dragging');
+    });
 
     window.addEventListener('contextmenu', (e) => e.preventDefault());
     window.addEventListener('auxclick', (e) => { if (e.button === 1) e.preventDefault(); });
@@ -392,8 +473,7 @@ export class FloatingOverlayManager {
 
   private openTransparentCanvas(): void {
     if (this.canvasWin && !this.canvasWin.isDestroyed()) {
-      this.canvasWin.show()
-      this.canvasWin.focus()
+      this.canvasWin.showInactive()
       if (this.ballWin && !this.ballWin.isDestroyed()) {
         this.ballWin.setAlwaysOnTop(true, 'screen-saver')
       }
@@ -407,29 +487,46 @@ export class FloatingOverlayManager {
     const display = screen.getDisplayNearestPoint(refPoint)
     const settings = this.vault.getSettings()
 
+    // 关键修复：
+    // 1. type: 'toolbar' (WS_EX_TOOLWINDOW) 让 Chrome/Edge 的 NativeWindowOcclusionTrackerWin 跳过遮挡判定，不再把底层 B 站视频判为 OCCLUDED 停帧黑屏
+    // 2. 高度比显示器少 2px，彻底避免触发 Windows DWM 独占全屏 MPO 切换导致硬件视频层黑屏
+    // 3. show: false + showInactive() 避免突然抢夺视频播放器焦点
     const win = new BrowserWindow({
       x: display.bounds.x,
       y: display.bounds.y,
       width: display.bounds.width,
-      height: display.bounds.height,
+      height: Math.max(200, display.bounds.height - 2),
+      type: 'toolbar',
       frame: false,
       transparent: true,
+      backgroundColor: '#00000000',
+      show: false,
       alwaysOnTop: true,
       skipTaskbar: true,
       resizable: false,
       movable: false,
       fullscreenable: false,
-      enableLargerThanScreen: true,
+      enableLargerThanScreen: false,
       hasShadow: false,
       webPreferences: {
         preload: path.join(__dirname, '../preload/overlay.js'),
         nodeIntegration: false,
         contextIsolation: true,
-        sandbox: false
+        sandbox: false,
+        backgroundThrottling: false
       }
     })
 
     win.setAlwaysOnTop(true, 'floating')
+    win.once('ready-to-show', () => {
+      if (!win.isDestroyed()) {
+        win.showInactive()
+      }
+      if (this.ballWin && !this.ballWin.isDestroyed()) {
+        this.ballWin.setAlwaysOnTop(true, 'screen-saver')
+        this.ballWin.moveTop()
+      }
+    })
     win.on('closed', () => {
       if (this.canvasWin === win) this.canvasWin = null
       this.clearSaveLock()
@@ -459,6 +556,7 @@ export class FloatingOverlayManager {
     overflow: hidden; background: transparent;
     font-family: "Segoe UI Variable", "PingFang SC", "Microsoft YaHei UI", sans-serif;
   }
+  #freeze-bg { position: fixed; inset: 0; width: 100vw; height: 100vh; object-fit: cover; object-position: top left; pointer-events: none; display: none; }
   #tint { position: fixed; inset: 0; pointer-events: none; background: rgba(255, 255, 255, 0); }
   canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; touch-action: none; cursor: none !important; }
   #cursor-dot { position: fixed; top: 0; left: 0; pointer-events: none; z-index: 50; will-change: transform; opacity: 0; transition: opacity 60ms ease; }
@@ -466,10 +564,10 @@ export class FloatingOverlayManager {
     position: fixed; top: 18px; left: 50%; transform: translateX(-50%);
     z-index: 40; display: flex; align-items: center; gap: 6px;
     padding: 6px 10px; border-radius: 16px;
-    background: rgba(15, 23, 42, 0.88); color: #f8fafc;
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(15, 23, 42, 0.92); color: #f8fafc;
+    border: 1px solid rgba(255, 255, 255, 0.16);
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32);
-    backdrop-filter: blur(10px); font-size: 12px;
+    font-size: 12px;
   }
   .drag-grip { cursor: move; opacity: 0.55; padding: 2px 4px; font-weight: 700; letter-spacing: 1px; }
   .btn {
@@ -497,6 +595,7 @@ export class FloatingOverlayManager {
 </style>
 </head>
 <body>
+  <img id="freeze-bg" alt="" />
   <div id="tint"></div>
   <canvas id="c"></canvas>
   <div id="cursor-dot"></div>
@@ -523,6 +622,8 @@ export class FloatingOverlayManager {
     </div>
 
     <div class="sep"></div>
+    <button class="btn" id="btn-freeze" title="若遇特殊受保护播放器变黑，可一键定格当前屏幕画面作底图继续批注">定格画面</button>
+    <div class="sep"></div>
     <button class="btn save" id="btn-save">保存到图库</button>
   </div>
 
@@ -534,10 +635,39 @@ export class FloatingOverlayManager {
     const canvas = document.getElementById('c');
     const ctx = canvas.getContext('2d');
     const tintEl = document.getElementById('tint');
+    const freezeBgEl = document.getElementById('freeze-bg');
+    const freezeBtn = document.getElementById('btn-freeze');
     const cursorDot = document.getElementById('cursor-dot');
     const toastEl = document.getElementById('toast');
     const saveBtn = document.getElementById('btn-save');
     const dpr = window.devicePixelRatio || 1;
+    let frozenBgDataUrl = null;
+
+    freezeBtn.addEventListener('click', async () => {
+      if (frozenBgDataUrl) {
+        frozenBgDataUrl = null;
+        freezeBgEl.style.display = 'none';
+        freezeBgEl.src = '';
+        freezeBtn.classList.remove('active');
+        freezeBtn.textContent = '定格画面';
+        return;
+      }
+      freezeBtn.textContent = '截取中...';
+      try {
+        const snap = await bridge.requestFreezeFrame();
+        if (snap) {
+          frozenBgDataUrl = snap;
+          freezeBgEl.src = snap;
+          freezeBgEl.style.display = 'block';
+          freezeBtn.classList.add('active');
+          freezeBtn.textContent = '解除定格';
+        } else {
+          freezeBtn.textContent = '定格画面';
+        }
+      } catch {
+        freezeBtn.textContent = '定格画面';
+      }
+    });
 
     function updateSaveLabel(name) { saveBtn.textContent = '存至「' + name + '」'; }
     updateSaveLabel(cfg.subjectName);
@@ -791,7 +921,8 @@ export class FloatingOverlayManager {
         inkDataUrl: canvas.toDataURL('image/png'),
         bgTintRgba: getTintRgba(),
         hasStrokes: strokes.length > 0,
-        closeAfter
+        closeAfter,
+        frozenBgDataUrl
       });
     }
 
@@ -832,7 +963,9 @@ export class FloatingOverlayManager {
             octx.fillStyle = data.bgTintRgba;
             octx.fillRect(0, 0, out.width, out.height);
           }
-          octx.drawImage(inkImg, 0, 0, out.width, out.height);
+          // 保持 1:1 顶部对齐（透明画布高度比物理屏小 2px，不拉伸错位）
+          const drawInkH = inkImg.naturalHeight ? Math.min(out.height, inkImg.naturalHeight) : out.height;
+          octx.drawImage(inkImg, 0, 0, out.width, drawInkH);
           bridge.sendCompositeDone({ mergedDataUrl: out.toDataURL('image/png'), closeAfter: data.closeAfter });
         } catch (err) {
           fail(err && err.message ? err.message : 'canvas_export_failed');
@@ -881,6 +1014,41 @@ export class FloatingOverlayManager {
     }
   }
 
+  private async captureUnderlyingDisplay(): Promise<string | null> {
+    if (!this.canvasWin || this.canvasWin.isDestroyed()) return null
+    const bounds = this.canvasWin.getBounds()
+    const display = screen.getDisplayNearestPoint({ x: bounds.x + 20, y: bounds.y + 20 })
+    const scaleFactor = display.scaleFactor || 1
+    const width = Math.round(display.bounds.width * scaleFactor)
+    const height = Math.round(display.bounds.height * scaleFactor)
+
+    this.canvasWin.setOpacity(0)
+    if (this.ballWin && !this.ballWin.isDestroyed()) {
+      this.ballWin.setOpacity(0)
+    }
+    await new Promise((r) => setTimeout(r, 85))
+
+    try {
+      const sources = await desktopCapturer.getSources({
+        types: ['screen'],
+        thumbnailSize: { width, height }
+      })
+      const matched = sources.find((s) => s.display_id === String(display.id)) || sources[0]
+      return matched ? matched.thumbnail.toDataURL() : null
+    } catch (err) {
+      logger.error('overlayManager', '截取定格画面失败', err)
+      return null
+    } finally {
+      if (this.canvasWin && !this.canvasWin.isDestroyed()) {
+        this.canvasWin.setOpacity(1)
+      }
+      if (this.ballWin && !this.ballWin.isDestroyed()) {
+        this.ballWin.setOpacity(1)
+        this.ballWin.setAlwaysOnTop(true, 'screen-saver')
+      }
+    }
+  }
+
   private async handleSaveComposite(req: OverlaySaveRequest): Promise<void> {
     // 若一笔未画就右键退出，则不存空图，立刻 resolve exit Promise
     if (req.closeAfter && !req.hasStrokes) {
@@ -919,28 +1087,31 @@ export class FloatingOverlayManager {
       }
     }, 4000)
 
-    const bounds = this.canvasWin.getBounds()
-    const display = screen.getDisplayNearestPoint({ x: bounds.x + 20, y: bounds.y + 20 })
-    const scaleFactor = display.scaleFactor || 1
-    const width = Math.round(display.bounds.width * scaleFactor)
-    const height = Math.round(display.bounds.height * scaleFactor)
-
-    this.canvasWin.setOpacity(0)
-    if (this.ballWin && !this.ballWin.isDestroyed()) {
-      this.ballWin.setOpacity(0)
-    }
-    await new Promise((r) => setTimeout(r, 85))
-
     try {
-      const sources = await desktopCapturer.getSources({
-        types: ['screen'],
-        thumbnailSize: { width, height }
-      })
-      const matched = sources.find((s) => s.display_id === String(display.id)) || sources[0]
-      if (!matched) {
-        throw new Error('desktopCapturer 未返回匹配显示器画面')
+      let bgDataUrl = req.frozenBgDataUrl || null
+      if (!bgDataUrl) {
+        const bounds = this.canvasWin.getBounds()
+        const display = screen.getDisplayNearestPoint({ x: bounds.x + 20, y: bounds.y + 20 })
+        const scaleFactor = display.scaleFactor || 1
+        const width = Math.round(display.bounds.width * scaleFactor)
+        const height = Math.round(display.bounds.height * scaleFactor)
+
+        this.canvasWin.setOpacity(0)
+        if (this.ballWin && !this.ballWin.isDestroyed()) {
+          this.ballWin.setOpacity(0)
+        }
+        await new Promise((r) => setTimeout(r, 85))
+
+        const sources = await desktopCapturer.getSources({
+          types: ['screen'],
+          thumbnailSize: { width, height }
+        })
+        const matched = sources.find((s) => s.display_id === String(display.id)) || sources[0]
+        if (!matched) {
+          throw new Error('desktopCapturer 未返回匹配显示器画面')
+        }
+        bgDataUrl = matched.thumbnail.toDataURL()
       }
-      const bgDataUrl = matched.thumbnail.toDataURL()
       if (this.canvasWin && !this.canvasWin.isDestroyed()) {
         this.canvasWin.webContents.send('cwk:overlay-composite', {
           bgDataUrl,

@@ -1,6 +1,6 @@
 {
   "name": "cwk-mentor",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "CwK_Mentor - 极简数位板理工科 AI 辅助学习工作台（ACP + Direct API + 向量记忆库）",
   "author": "CwK",
   "main": "./out/main/index.js",

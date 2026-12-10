@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { ChevronDown, ChevronUp, Sparkles, Trash2, Plus, Image as ImageIcon } from 'lucide-react'
+import { ChevronDown, ChevronUp, Sparkles, Trash2, Plus, Image as ImageIcon, ImagePlus } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
 
 export const ProblemDock: React.FC = () => {
@@ -8,6 +8,7 @@ export const ProblemDock: React.FC = () => {
   const removeProblemImage = useAppStore((s) => s.removeProblemImage)
   const sendMentor = useAppStore((s) => s.sendMentor)
   const addProblemImage = useAppStore((s) => s.addProblemImage)
+  const addCanvasImage = useAppStore((s) => s.addCanvasImage)
 
   const [collapsed, setCollapsed] = useState(false)
   const [selectedIdx, setSelectedIdx] = useState(0)
@@ -76,6 +77,19 @@ export const ProblemDock: React.FC = () => {
           >
             <Plus className="w-3.5 h-3.5" />
           </button>
+          {currentSrc && (
+            <button
+              onClick={async () => {
+                await addCanvasImage(currentSrc, currentImg?.caption || '题目图片')
+                setCollapsed(true)
+              }}
+              className="flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25 font-medium"
+              title="把当前题目图片按原比例放置到画布上，方便直接对照/圈画演算"
+            >
+              <ImagePlus className="w-3 h-3" />
+              <span>放置到画布</span>
+            </button>
+          )}
           <button
             onClick={() => void sendMentor('explain', '请结合题干图清晰讲解解题思路与关键推导步骤。')}
             className="flex items-center gap-1 px-2 py-0.5 rounded-lg bg-sky-500/15 text-sky-600 dark:text-sky-300 hover:bg-sky-500/25 font-medium"

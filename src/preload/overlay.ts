@@ -28,6 +28,8 @@ contextBridge.exposeInMainWorld('cwkOverlay', {
     return () => ipcRenderer.removeListener('cwk:ball-pen-buttons', h)
   },
   ballMove: (dx: number, dy: number) => ipcRenderer.send('cwk:ball-move', dx, dy),
+  ballDragStart: () => ipcRenderer.send('cwk:ball-drag-start'),
+  ballDragEnd: () => ipcRenderer.send('cwk:ball-drag-end'),
   ballLeftClick: () => ipcRenderer.send('cwk:ball-left-click'),
   ballRightClick: () => ipcRenderer.send('cwk:ball-right-click'),
   ballMiddleClick: () => ipcRenderer.send('cwk:ball-middle-click'),
@@ -60,7 +62,9 @@ contextBridge.exposeInMainWorld('cwkOverlay', {
     bgTintRgba: string
     hasStrokes: boolean
     closeAfter: boolean
+    frozenBgDataUrl?: string | null
   }) => ipcRenderer.send('cwk:overlay-save-submit', req),
+  requestFreezeFrame: () => ipcRenderer.invoke('cwk:overlay-freeze-frame') as Promise<string | null>,
   sendCompositeDone: (payload: { mergedDataUrl: string | null; closeAfter: boolean; error?: string }) =>
     ipcRenderer.send('cwk:overlay-composite-done', payload)
 })

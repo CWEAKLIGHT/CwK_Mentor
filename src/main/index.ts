@@ -10,6 +10,9 @@ import { captureScreenRegion } from './capture'
 import { FloatingOverlayManager } from './overlayManager'
 import { logger } from './logger'
 
+// 防止 Windows Chromium 原生窗口遮挡检测误判透明覆层或挂起渲染
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
+
 let mainWindow: BrowserWindow | null = null
 let vault: VaultStore
 let mentor: MentorService

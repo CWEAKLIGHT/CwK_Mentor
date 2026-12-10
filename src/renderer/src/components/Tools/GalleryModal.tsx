@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import {
   X,
   Images,
+  ImagePlus,
   Calendar,
   Trash2,
   Check,
@@ -24,6 +25,7 @@ export const GalleryModal: React.FC = () => {
   const ensureAssetLoaded = useAppStore((s) => s.ensureAssetLoaded)
   const addPendingAttachments = useAppStore((s) => s.addPendingAttachments)
   const addProblemImage = useAppStore((s) => s.addProblemImage)
+  const addCanvasImage = useAppStore((s) => s.addCanvasImage)
   const showToast = useAppStore((s) => s.showToast)
 
   const [selectedDate, setSelectedDate] = useState<string>('ALL')
@@ -93,6 +95,28 @@ export const GalleryModal: React.FC = () => {
     if (!dataUrl) return
     await addProblemImage(dataUrl, caption)
     showToast('已放入当前题干参考区')
+  }
+
+  const placeSingleToCanvas = async (assetName: string, caption: string) => {
+    const dataUrl = assetCache[assetName] || (await ensureAssetLoaded(assetName))
+    if (!dataUrl) return
+    await addCanvasImage(dataUrl, caption)
+    setActiveModal('none')
+  }
+
+  const placeSelectedToCanvas = async () => {
+    const picked = galleryItems.filter((i) => checkedIds.includes(i.id))
+    let placed = 0
+    for (const item of picked) {
+      const dataUrl = assetCache[item.assetName] || (await ensureAssetLoaded(item.assetName))
+      if (dataUrl) {
+        await addCanvasImage(dataUrl, `${currentSubject.short} · ${item.caption}`)
+        placed += 1
+      }
+    }
+    if (placed > 0) {
+      setActiveModal('none')
+    }
   }
 
   return (
@@ -249,6 +273,16 @@ export const GalleryModal: React.FC = () => {
                             <button
                               onClick={(e) => {
                                 e.stopPropagation()
+                                void placeSingleToCanvas(item.assetName, item.caption)
+                              }}
+                              className="p-1.5 rounded-lg bg-emerald-600/90 text-white hover:bg-emerald-500"
+                              title="直接放置到画布当题目"
+                            >
+                              <ImagePlus className="w-3 h-3" />
+                            </button>
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation()
                                 void sendToProblemDock(item.assetName, item.caption)
                               }}
                               className="p-1.5 rounded-lg bg-slate-900/75 text-white hover:bg-slate-900"
@@ -297,6 +331,14 @@ export const GalleryModal: React.FC = () => {
                   className="px-3.5 py-1.5 rounded-xl hover:bg-slate-500/10"
                 >
                   关闭
+                </button>
+                <button
+                  disabled={checkedIds.length === 0}
+                  onClick={() => void placeSelectedToCanvas()}
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 text-white font-medium hover:bg-emerald-500 disabled:opacity-40 transition"
+                >
+                  <ImagePlus className="w-3.5 h-3.5" />
+                  <span>放置到画布 ({checkedIds.length})</span>
                 </button>
                 <button
                   disabled={checkedIds.length === 0}
