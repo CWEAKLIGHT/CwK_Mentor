@@ -8,7 +8,7 @@ export function createDefaultSettings(): AppSettings {
       apiKey: '',
       model: 'gpt-4o',
       temperature: 0.3,
-      maxTokens: 4096,
+      maxTokens: 16384,
       proxy: {
         enabled: false,
         url: 'http://127.0.0.1:7897'

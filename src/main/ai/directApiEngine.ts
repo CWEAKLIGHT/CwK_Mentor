@@ -235,17 +235,22 @@ export async function runDirectApiTurn(params: {
   const toolEvents: ToolEventBadge[] = []
 
   // 最多允许 5 轮 Tool Calling（AI 查历史 -> 读档案 -> 改保存内容 -> 输出回答）
+  const effectiveMaxTokens = Math.max(512, api.maxTokens ?? 16384)
+  let hitLengthLimit = false
+
   for (let round = 0; round < 5; round++) {
     const bodyObj = buildChatRequestBody({
       model: api.model || 'gpt-4o',
       messages,
       temperature: api.temperature ?? 0.3,
-      maxTokens: api.maxTokens ?? 4096,
+      maxTokens: effectiveMaxTokens,
       stream: true,
       tools: api.enableMemoryTools ? MEMORY_OPENAI_TOOLS : undefined
     })
 
     let roundText = ''
+    let roundThinking = ''
+    let roundFinishReason = ''
     const toolCallsByIndex = new Map<number, OpenAiToolCallAcc>()
 
     await requestSseStream(
@@ -259,7 +264,7 @@ export async function runDirectApiTurn(params: {
         body: JSON.stringify(bodyObj),
         proxy: api.proxy,
         signal,
-        timeoutMs: 120_000
+        timeoutMs: 240_000
       },
       (rawData) => {
         if (rawData === '[DONE]') return
@@ -269,12 +274,17 @@ export async function runDirectApiTurn(params: {
         } catch {
           return
         }
-        const delta = chunk?.choices?.[0]?.delta
+        const choice = chunk?.choices?.[0]
+        if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+          roundFinishReason = choice.finish_reason
+        }
+        const delta = choice?.delta
         if (!delta) return
 
         // 兼容 DeepSeek / OpenAI reasoning_content
         const reasoning = delta.reasoning_content || delta.thinking
         if (typeof reasoning === 'string' && reasoning) {
+          roundThinking += reasoning
           fullThinking += reasoning
           emit({
             requestId: payload.requestId,
@@ -312,6 +322,10 @@ export async function runDirectApiTurn(params: {
       }
     )
 
+    if (roundFinishReason === 'length') {
+      hitLengthLimit = true
+    }
+
     const toolCalls = Array.from(toolCallsByIndex.entries())
       .sort((a, b) => a[0] - b[0])
       .map(([, v]) => v)
@@ -321,8 +335,8 @@ export async function runDirectApiTurn(params: {
       break
     }
 
-    // 将 assistant 的 tool_calls 压入消息栈
-    messages.push({
+    // 将 assistant 的 tool_calls 压入消息栈（兼容 DeepSeek 推理模型需回传 reasoning_content）
+    const assistantMsg: Record<string, any> = {
       role: 'assistant',
       content: roundText || null,
       tool_calls: toolCalls.map((tc) => ({
@@ -330,7 +344,11 @@ export async function runDirectApiTurn(params: {
         type: 'function',
         function: { name: tc.name, arguments: tc.arguments }
       }))
-    })
+    }
+    if (roundThinking) {
+      assistantMsg.reasoning_content = roundThinking
+    }
+    messages.push(assistantMsg)
 
     // 逐个执行记忆读写工具
     for (const tc of toolCalls) {
@@ -387,6 +405,28 @@ export async function runDirectApiTurn(params: {
           content: JSON.stringify({ error: badge.summary })
         })
       }
+    }
+  }
+
+  if (hitLengthLimit) {
+    if (!fullContent.trim()) {
+      const warnText = `> ⚠️ 模型在「思考过程」中已耗尽当前最大输出上限（\`maxTokens = ${effectiveMaxTokens}\`），导致正文未及输出。请在「设置 → 直连 API」将最大输出 Token 调大（深度推理模型建议 16384 或 32768），然后点下方「重新生成」。`
+      fullContent = warnText
+      emit({
+        requestId: payload.requestId,
+        recordId: payload.recordId,
+        type: 'delta',
+        text: warnText
+      })
+    } else {
+      const tailNote = `\n\n> ⚠️ 回复已达当前 \`maxTokens = ${effectiveMaxTokens}\` 上限被截断，可在「设置 → 直连 API」调大最大输出 Token。`
+      fullContent += tailNote
+      emit({
+        requestId: payload.requestId,
+        recordId: payload.recordId,
+        type: 'delta',
+        text: tailNote
+      })
     }
   }
 

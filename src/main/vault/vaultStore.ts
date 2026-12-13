@@ -17,9 +17,12 @@ import type {
   StudyRecord,
   StudyRecordSummary,
   SubjectId,
+  SubjectInfo,
   TestConnectionResult,
   VectorSearchHit
 } from '../../shared/types'
+import { DEFAULT_SUBJECTS } from '../../shared/types'
+import { normalizeSubjectId } from '../../shared/draftIsolation'
 import { sanitizeSvgMarkup } from '../../shared/svgSanitize'
 import { createDefaultSettings, createEmptyRecord } from '../../shared/defaults'
 import { cosineSimilarity, lexicalSimilarity } from '../../shared/mathTools'
@@ -51,6 +54,8 @@ export interface CanvasStatePatch {
   canvasImages?: CanvasImageItem[]
   activeDraftVersion?: number
   draftVersionCount?: number
+  draftNames?: Record<number, string>
+  tags?: string[]
   mastery?: MasteryLevel
   review?: ReviewSchedule
 }
@@ -125,6 +130,7 @@ export class VaultStore {
   private lastDraftActivityStamp = new Map<string, number>()
   private summaryCache = new Map<string, StudyRecordSummary>()
   private docTextCache = new Map<string, string>()
+  private subjectsCache: SubjectInfo[] = DEFAULT_SUBJECTS.map((s) => ({ ...s }))
   private rawEncryptedSecrets = { apiKey: '', embeddingApiKey: '' }
   private notesWatcher: fs.FSWatcher | null = null
   private selfWritingNotes = new Set<string>()
@@ -148,11 +154,28 @@ export class VaultStore {
     fs.mkdirSync(this.notesDir, { recursive: true })
     fs.mkdirSync(this.assetsDir, { recursive: true })
 
+    this.loadSubjectsCacheQuietly()
     this.loadVectors()
     this.loadGallery()
     this.loadCustomStamps()
     this.loadActivity()
     this.warmRecordCaches()
+  }
+
+  private loadSubjectsCacheQuietly(): void {
+    if (!fs.existsSync(this.settingsPath)) return
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.settingsPath, 'utf8'))
+      if (Array.isArray(raw?.subjects) && raw.subjects.length > 0) {
+        this.subjectsCache = raw.subjects
+      }
+    } catch {
+      // 损坏的 settings.json 交由 getSettings 统一备份处理
+    }
+  }
+
+  private normalizeSubject(rawSubject: SubjectId | undefined): SubjectId {
+    return normalizeSubjectId(rawSubject, this.subjectsCache)
   }
 
   // ==================== 内存缓存预热与单条增量维护 ====================
@@ -161,7 +184,7 @@ export class VaultStore {
     return {
       id: rec.id,
       title: rec.title,
-      subject: rec.subject,
+      subject: this.normalizeSubject(rec.subject),
       tags: rec.tags || [],
       pitfalls: rec.pitfalls || [],
       summary: rec.summary || '',
@@ -261,6 +284,7 @@ export class VaultStore {
         }
         merged.embedding.apiKey = dec.value
       }
+      this.subjectsCache = merged.subjects
       return merged
     } catch (err) {
       backupCorruptFile(this.settingsPath, 'VaultStore.getSettings', err)
@@ -285,6 +309,9 @@ export class VaultStore {
     }
 
     atomicWriteFileSync(this.settingsPath, JSON.stringify(toWrite, null, 2))
+    if (Array.isArray(settings.subjects) && settings.subjects.length > 0) {
+      this.subjectsCache = settings.subjects
+    }
     return settings
   }
 
@@ -375,7 +402,7 @@ export class VaultStore {
 
   createRecord(subject: SubjectId = 'circuits', title?: string): StudyRecord {
     const id = `rec_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`
-    const rec = createEmptyRecord(id, subject, title)
+    const rec = createEmptyRecord(id, this.normalizeSubject(subject), title)
     return this.saveRecord(rec)
   }
 
@@ -383,7 +410,11 @@ export class VaultStore {
     const p = this.recordPath(id)
     if (!fs.existsSync(p)) return null
     try {
-      return JSON.parse(fs.readFileSync(p, 'utf8')) as StudyRecord
+      const rec = JSON.parse(fs.readFileSync(p, 'utf8')) as StudyRecord
+      if (rec && rec.subject) {
+        rec.subject = this.normalizeSubject(rec.subject)
+      }
+      return rec
     } catch (err) {
       backupCorruptFile(p, 'VaultStore.getRecord', err)
       return null
@@ -415,12 +446,13 @@ export class VaultStore {
     const metaChanged =
       (patch.title !== undefined && patch.title !== existing.title) ||
       (patch.subject !== undefined && patch.subject !== existing.subject) ||
-      (patch.mastery !== undefined && patch.mastery !== existing.mastery)
+      (patch.mastery !== undefined && patch.mastery !== existing.mastery) ||
+      patch.tags !== undefined
 
     const merged: StudyRecord = {
       ...existing,
       ...(patch.title !== undefined ? { title: patch.title } : {}),
-      ...(patch.subject !== undefined ? { subject: patch.subject } : {}),
+      ...(patch.subject !== undefined ? { subject: this.normalizeSubject(patch.subject) } : {}),
       ...(patch.problemText !== undefined ? { problemText: patch.problemText } : {}),
       ...(patch.problemImages !== undefined ? { problemImages: patch.problemImages } : {}),
       ...(patch.strokes !== undefined ? { strokes: patch.strokes } : {}),
@@ -429,6 +461,8 @@ export class VaultStore {
       ...(patch.canvasImages !== undefined ? { canvasImages: patch.canvasImages } : {}),
       ...(patch.activeDraftVersion !== undefined ? { activeDraftVersion: patch.activeDraftVersion } : {}),
       ...(patch.draftVersionCount !== undefined ? { draftVersionCount: patch.draftVersionCount } : {}),
+      ...(patch.draftNames !== undefined ? { draftNames: patch.draftNames } : {}),
+      ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
       ...(patch.mastery !== undefined ? { mastery: patch.mastery } : {}),
       ...(patch.review !== undefined ? { review: patch.review } : {})
     }
@@ -469,7 +503,7 @@ export class VaultStore {
     const merged: StudyRecord = {
       ...existing,
       ...(patch.title !== undefined ? { title: patch.title.trim() || existing.title } : {}),
-      ...(patch.subject !== undefined ? { subject: patch.subject } : {}),
+      ...(patch.subject !== undefined ? { subject: this.normalizeSubject(patch.subject) } : {}),
       ...(patch.tags !== undefined ? { tags: Array.from(new Set(patch.tags.map((t) => t.trim()).filter(Boolean))) } : {}),
       ...(patch.pitfalls !== undefined
         ? { pitfalls: Array.from(new Set(patch.pitfalls.map((t) => t.trim()).filter(Boolean))) }
@@ -534,11 +568,14 @@ export class VaultStore {
   }
 
   listRecords(subject?: SubjectId): StudyRecordSummary[] {
+    const targetSubj = subject ? this.normalizeSubject(subject) : undefined
     const list: StudyRecordSummary[] = []
     for (const item of this.summaryCache.values()) {
-      if (subject && item.subject !== subject) continue
+      const normalizedItemSubj = this.normalizeSubject(item.subject)
+      if (targetSubj && normalizedItemSubj !== targetSubj) continue
       list.push({
         ...item,
+        subject: normalizedItemSubj,
         hasEmbedding: Boolean(this.vectorIndex.entries[item.id])
       })
     }

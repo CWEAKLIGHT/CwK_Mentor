@@ -1,8 +1,9 @@
 import { BrowserWindow, desktopCapturer, ipcMain, screen } from 'electron'
 import path from 'path'
-import type { GalleryItem, PenButtonBindings, SubjectId } from '../shared/types'
+import { DEFAULT_SUBJECTS, type GalleryItem, type MentorActionMode, type PenButtonBindings, type SubjectId } from '../shared/types'
 import { resolvePenButtons } from '../shared/penButton'
 import type { VaultStore } from './vault/vaultStore'
+import type { MentorService } from './ai/mentorService'
 import { logger } from './logger'
 
 interface OverlaySaveRequest {
@@ -11,6 +12,8 @@ interface OverlaySaveRequest {
   hasStrokes: boolean
   closeAfter: boolean
   frozenBgDataUrl?: string | null
+  targetSubjectId?: SubjectId
+  targetSubjectName?: string
 }
 
 /**
@@ -22,8 +25,11 @@ interface OverlaySaveRequest {
 export class FloatingOverlayManager {
   private vault: VaultStore
   private getMainWindow: () => BrowserWindow | null
+  private mentor: MentorService | null
   private currentSubjectId: SubjectId = 'circuits'
   private currentSubjectName = '电路分析'
+  private activeOverlayRequestId: string | null = null
+  private activeOverlayRecordId: string | null = null
 
   private ballWin: BrowserWindow | null = null
   private canvasWin: BrowserWindow | null = null
@@ -33,10 +39,22 @@ export class FloatingOverlayManager {
   private pendingExitResolve: (() => void) | null = null
   private ballDragTimer: ReturnType<typeof setInterval> | null = null
 
-  constructor(vault: VaultStore, getMainWindow: () => BrowserWindow | null) {
+  constructor(vault: VaultStore, getMainWindow: () => BrowserWindow | null, mentor?: MentorService) {
     this.vault = vault
     this.getMainWindow = getMainWindow
+    this.mentor = mentor ?? null
     this.registerIpc()
+  }
+
+  private getSubjectList(): Array<{ id: string; name: string; short: string; color: string }> {
+    const list = this.vault.getSettings().subjects
+    const src = list && list.length > 0 ? list : DEFAULT_SUBJECTS
+    return src.map((s) => ({
+      id: s.id,
+      name: s.name,
+      short: s.short || s.name.slice(0, 4),
+      color: s.color || '#0ea5e9'
+    }))
   }
 
   setCurrentSubject(subjectId: SubjectId, subjectName: string): void {
@@ -45,7 +63,8 @@ export class FloatingOverlayManager {
     if (this.canvasWin && !this.canvasWin.isDestroyed()) {
       this.canvasWin.webContents.send('cwk:overlay-subject', {
         subjectId,
-        subjectName
+        subjectName,
+        subjects: this.getSubjectList()
       })
     }
   }
@@ -153,13 +172,139 @@ export class FloatingOverlayManager {
       return this.captureUnderlyingDisplay()
     })
 
+    ipcMain.on('cwk:overlay-focus', () => {
+      if (this.canvasWin && !this.canvasWin.isDestroyed()) {
+        this.canvasWin.focus()
+      }
+      if (this.ballWin && !this.ballWin.isDestroyed()) {
+        this.ballWin.setAlwaysOnTop(true, 'screen-saver')
+      }
+    })
+
+    ipcMain.handle(
+      'cwk:overlay-ask-mentor',
+      async (
+        _ev,
+        req: {
+          requestId: string
+          mode: MentorActionMode
+          userText: string
+          imageDataUrl?: string | null
+          subjectId?: SubjectId
+          subjectName?: string
+        }
+      ) => {
+        if (!this.mentor) {
+          return { accepted: false, error: 'AI 导师服务未就绪' }
+        }
+        const subjId = (req.subjectId || this.currentSubjectId || 'circuits') as SubjectId
+        const subjName =
+          req.subjectName ||
+          this.getSubjectList().find((s) => s.id === subjId)?.name ||
+          this.currentSubjectName
+        const existing = this.vault.listRecords(subjId)
+        let targetRecId = existing[0]?.id
+        if (!targetRecId) {
+          const created = this.vault.createRecord(subjId, `${subjName} · 屏幕草稿伴学`)
+          targetRecId = created.id
+        }
+
+        this.activeOverlayRequestId = req.requestId
+        this.activeOverlayRecordId = targetRecId
+
+        const imagesBase64 = req.imageDataUrl
+          ? [{ dataUrl: req.imageDataUrl, label: '屏幕草稿截图' }]
+          : undefined
+
+        void this.mentor.sendMessage(
+          {
+            requestId: req.requestId,
+            recordId: targetRecId,
+            mode: req.mode || 'chat',
+            userText: req.userText,
+            imagesBase64
+          },
+          (streamEvent) => {
+            if (this.canvasWin && !this.canvasWin.isDestroyed()) {
+              this.canvasWin.webContents.send('cwk:overlay-ai-stream', streamEvent)
+            }
+            if (streamEvent.type === 'done' || streamEvent.type === 'error') {
+              if (this.activeOverlayRequestId === req.requestId) {
+                this.activeOverlayRequestId = null
+              }
+              const mainWin = this.getMainWindow()
+              if (mainWin && !mainWin.isDestroyed()) {
+                mainWin.webContents.send('cwk:record-external-updated', targetRecId)
+              }
+            }
+          }
+        )
+
+        return { accepted: true, recordId: targetRecId }
+      }
+    )
+
+    ipcMain.on('cwk:overlay-stop-mentor', (_ev, requestId: string) => {
+      if (this.mentor && requestId) {
+        this.mentor.stopRequest(requestId, this.activeOverlayRecordId || undefined)
+        if (this.activeOverlayRequestId === requestId) {
+          this.activeOverlayRequestId = null
+        }
+      }
+    })
+
+    ipcMain.handle('cwk:overlay-create-subject', async (_ev, rawName: string) => {
+      const clean = String(rawName || '').trim().slice(0, 20)
+      if (!clean) return { ok: false, error: '科目名称不能为空' }
+      try {
+        const settings = this.vault.getSettings()
+        const existing = settings.subjects?.length ? [...settings.subjects] : [...DEFAULT_SUBJECTS]
+        const dup = existing.find((s) => s.name === clean || s.short === clean)
+        if (dup) {
+          return { ok: true, subject: dup, subjects: this.getSubjectList() }
+        }
+        const palette = ['#8b5cf6', '#0891b2', '#db2777', '#ea580c', '#16a34a', '#4f46e5']
+        const newSubj = {
+          id: `subj_${Date.now().toString(36)}`,
+          name: clean,
+          short: clean.slice(0, 4),
+          color: palette[existing.length % palette.length],
+          pitfallHints: '重点核查：核心定义、推导步骤、单位量纲与边界条件。'
+        }
+        this.vault.saveSettings({ ...settings, subjects: [...existing, newSubj] })
+        const updated = this.getSubjectList()
+        const mainWin = this.getMainWindow()
+        if (mainWin && !mainWin.isDestroyed()) {
+          mainWin.webContents.send('cwk:gallery-updated', null)
+        }
+        return { ok: true, subject: newSubj, subjects: updated }
+      } catch (err) {
+        logger.error('overlayManager', '悬浮窗新建科目失败', err)
+        return { ok: false, error: '创建科目失败' }
+      }
+    })
+
     ipcMain.on(
       'cwk:overlay-composite-done',
-      (_ev, payload: { mergedDataUrl: string | null; closeAfter: boolean; error?: string }) => {
+      (
+        _ev,
+        payload: {
+          mergedDataUrl: string | null
+          closeAfter: boolean
+          targetSubjectId?: SubjectId
+          targetSubjectName?: string
+          error?: string
+        }
+      ) => {
         try {
           if (payload.mergedDataUrl) {
+            const saveSubjId = payload.targetSubjectId || this.currentSubjectId
+            const allSubjs = this.getSubjectList()
+            const matchedSubj = allSubjs.find((s) => s.id === saveSubjId)
+            const saveSubjName =
+              payload.targetSubjectName || matchedSubj?.name || this.currentSubjectName
             const item: GalleryItem = this.vault.addGalleryItem(
-              this.currentSubjectId,
+              saveSubjId,
               payload.mergedDataUrl
             )
             const mainWin = this.getMainWindow()
@@ -169,7 +314,7 @@ export class FloatingOverlayManager {
             if (this.canvasWin && !this.canvasWin.isDestroyed() && !payload.closeAfter) {
               this.canvasWin.webContents.send(
                 'cwk:overlay-saved-toast',
-                `已保存至「${this.currentSubjectName}」图库`
+                `已保存至「${saveSubjName}」图库`
               )
             }
           } else {
@@ -539,6 +684,7 @@ export class FloatingOverlayManager {
     const initCfg = JSON.stringify({
       subjectId: this.currentSubjectId,
       subjectName: this.currentSubjectName,
+      subjects: this.getSubjectList(),
       cursorPreset: settings.canvas.cursorPreset || 'dot',
       cursorSize: settings.canvas.cursorSize ?? 8,
       pressureSensitivity: settings.canvas.pressureSensitivity ?? 0.9,
@@ -580,6 +726,100 @@ export class FloatingOverlayManager {
   .btn.active { background: rgba(56, 189, 248, 0.28); color: #7dd3fc; font-weight: 600; }
   .btn.save { background: #0284c7; color: #fff; font-weight: 600; padding: 5px 12px; }
   .btn.save:hover { background: #0ea5e9; }
+  .btn.ask { background: linear-gradient(135deg, #7c3aed, #2563eb); color: #fff; font-weight: 600; padding: 5px 11px; }
+  .btn.ask:hover { filter: brightness(1.12); }
+  #ask-panel {
+    position: fixed; top: 76px; right: 24px; width: 430px; height: 530px;
+    min-width: 320px; min-height: 320px; max-width: calc(100vw - 32px); max-height: calc(100vh - 96px);
+    z-index: 45; display: none; flex-direction: column; resize: both; overflow: hidden;
+    border-radius: 16px; background: rgba(17, 22, 31, 0.94); color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.52);
+  }
+  #ask-panel.open { display: flex; }
+  #ask-header {
+    height: 40px; padding: 0 12px; display: flex; align-items: center; gap: 6px;
+    background: rgba(30, 41, 59, 0.85); border-bottom: 1px solid rgba(255,255,255,0.09);
+    cursor: move; flex-shrink: 0; font-size: 12px; font-weight: 600;
+  }
+  #ask-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #ask-messages {
+    flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px;
+    font-size: 13px; line-height: 1.65; user-select: text;
+  }
+  .ask-msg {
+    padding: 9px 12px; border-radius: 12px; max-width: 96%; word-break: break-word;
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .ask-msg.user {
+    align-self: flex-end; background: rgba(14, 165, 233, 0.16); border-color: rgba(56, 189, 248, 0.28);
+  }
+  .ask-msg.assistant {
+    align-self: flex-start; background: rgba(30, 41, 59, 0.82); width: 100%;
+  }
+  .ask-msg img.thumb {
+    display: block; max-width: 100%; max-height: 130px; border-radius: 8px;
+    margin-bottom: 6px; border: 1px solid rgba(255,255,255,0.14);
+  }
+  .ask-think {
+    font-size: 11px; color: #94a3b8; margin-bottom: 6px;
+    border-left: 2px solid rgba(56, 189, 248, 0.4); padding-left: 8px;
+  }
+  .ask-think summary { cursor: pointer; user-select: none; margin-bottom: 4px; }
+  .ask-think pre { margin: 0; white-space: pre-wrap; font-family: inherit; max-height: 130px; overflow-y: auto; }
+  .ask-md p { margin: 0.35em 0; }
+  .ask-md h1, .ask-md h2, .ask-md h3 { margin: 0.6em 0 0.3em; font-weight: 600; color: #f8fafc; font-size: 1.05em; }
+  .ask-md ul, .ask-md ol { margin: 0.35em 0; padding-left: 1.3em; }
+  .ask-md code { background: rgba(148,163,184,0.18); padding: 1px 4px; border-radius: 4px; font-family: Consolas, monospace; font-size: 0.9em; color: #bae6fd; }
+  .ask-md pre { background: rgba(2, 6, 23, 0.65); padding: 8px 10px; border-radius: 8px; overflow-x: auto; margin: 0.45em 0; }
+  .ask-md pre code { background: transparent; padding: 0; color: #e2e8f0; }
+  .ask-md table { width: 100%; border-collapse: collapse; margin: 0.5em 0; font-size: 12px; }
+  .ask-md th, .ask-md td { border: 1px solid rgba(148,163,184,0.22); padding: 4px 7px; text-align: left; }
+  .ask-md th { background: rgba(148,163,184,0.14); font-weight: 600; }
+  .ask-md .math-inline { color: #fde68a; font-family: Cambria Math, Consolas, serif; padding: 0 2px; }
+  .ask-md .math-block { display: block; color: #fde68a; background: rgba(250,204,21,0.08); border-left: 2px solid rgba(250,204,21,0.45); padding: 6px 10px; border-radius: 6px; margin: 0.45em 0; overflow-x: auto; font-family: Cambria Math, Consolas, serif; }
+  #ask-composer {
+    padding: 8px 10px 10px; border-top: 1px solid rgba(255,255,255,0.1);
+    background: rgba(15, 23, 42, 0.85); display: flex; flex-direction: column; gap: 6px; flex-shrink: 0;
+  }
+  #ask-preview-row {
+    display: none; align-items: center; gap: 8px; padding: 5px 8px;
+    border-radius: 9px; background: rgba(30, 41, 59, 0.9); border: 1px solid rgba(56, 189, 248, 0.3);
+    font-size: 11px;
+  }
+  #ask-preview-row.has-img { display: flex; }
+  #ask-preview-img { width: 58px; height: 34px; object-fit: cover; border-radius: 5px; border: 1px solid rgba(255,255,255,0.18); }
+  #ask-modes { display: flex; align-items: center; gap: 5px; }
+  .mode-chip {
+    border: 1px solid rgba(255,255,255,0.14); background: transparent; color: #cbd5e1;
+    border-radius: 8px; padding: 2px 8px; font-size: 11px; cursor: pointer;
+  }
+  .mode-chip.active { background: rgba(56, 189, 248, 0.24); border-color: rgba(56, 189, 248, 0.6); color: #7dd3fc; font-weight: 600; }
+  #ask-input-wrap { display: flex; gap: 6px; align-items: flex-end; }
+  #ask-input {
+    flex: 1; min-height: 54px; max-height: 110px; resize: none;
+    border-radius: 10px; border: 1px solid rgba(148,163,184,0.28);
+    background: rgba(30, 41, 59, 0.92); color: #f8fafc;
+    padding: 7px 10px; font-size: 12px; line-height: 1.5; outline: none;
+    font-family: inherit; user-select: text;
+  }
+  #ask-input:focus { border-color: rgba(56, 189, 248, 0.75); }
+  #btn-ask-send { height: 34px; padding: 0 12px; }
+  .subj-select {
+    background: rgba(30, 41, 59, 0.95); color: #e2e8f0;
+    border: 1px solid rgba(255, 255, 255, 0.22); border-radius: 9px;
+    padding: 4px 8px; font-size: 12px; outline: none; cursor: pointer; max-width: 120px;
+  }
+  .subj-select option { background: #0f172a; color: #f8fafc; }
+  #new-subj-box {
+    display: none; align-items: center; gap: 4px;
+    background: rgba(30, 41, 59, 0.96); border: 1px solid rgba(56, 189, 248, 0.55);
+    border-radius: 9px; padding: 2px 6px;
+  }
+  #new-subj-input {
+    width: 96px; border: none; outline: none; background: transparent;
+    color: #f8fafc; font-size: 12px; user-select: text;
+  }
   .swatch { width: 16px; height: 16px; border-radius: 999px; border: 2px solid transparent; cursor: pointer; transition: transform 100ms ease; }
   .swatch.active { border-color: #fff; transform: scale(1.14); }
   .sep { width: 1px; height: 18px; background: rgba(255,255,255,0.16); margin: 0 2px; }
@@ -624,7 +864,48 @@ export class FloatingOverlayManager {
     <div class="sep"></div>
     <button class="btn" id="btn-freeze" title="若遇特殊受保护播放器变黑，可一键定格当前屏幕画面作底图继续批注">定格画面</button>
     <div class="sep"></div>
+    <select class="subj-select" id="subject-select" title="选择保存目标科目（可保存到其他科目或新建科目）"></select>
+    <div id="new-subj-box">
+      <input id="new-subj-input" type="text" placeholder="输入科目名..." maxlength="18" />
+      <button class="btn active" id="btn-new-subj-ok" style="padding:2px 6px;font-size:11px">确定</button>
+      <button class="btn" id="btn-new-subj-cancel" style="padding:2px 5px;font-size:11px">×</button>
+    </div>
     <button class="btn save" id="btn-save">保存到图库</button>
+    <button class="btn ask" id="btn-ask-ai" title="截取当前屏幕画面 + 你的透明草稿圈画，不切换主软件直接弹出悬浮框自定义提示词问 AI">✨ 截图问AI</button>
+  </div>
+
+  <!-- 悬浮屏幕草稿问答抽屉（不切回主软件、不遮挡网课核心区，可拖动与拉伸） -->
+  <div id="ask-panel">
+    <div id="ask-header">
+      <span style="opacity:0.55">⋮⋮</span>
+      <span id="ask-title">✨ 屏幕草稿伴学</span>
+      <button class="btn" id="btn-ask-recap" style="padding:3px 7px;font-size:11px" title="重新截取当前屏幕 + 新画的草稿">重截画面</button>
+      <button class="btn" id="btn-ask-clear" style="padding:3px 7px;font-size:11px" title="清空当前悬浮对话显示">清屏</button>
+      <button class="btn" id="btn-ask-close" style="padding:3px 7px;font-size:13px" title="收起悬浮问答窗">×</button>
+    </div>
+    <div id="ask-messages">
+      <div style="font-size:12px;opacity:0.65;text-align:center;padding:18px 8px">
+        在屏幕上随手圈出不懂的公式或电路，自定义提示词按 Enter 即可直接提问；<br/>问答会自动同步保存到 CwK_Mentor 记忆库～
+      </div>
+    </div>
+    <div id="ask-composer">
+      <div id="ask-preview-row">
+        <img id="ask-preview-img" alt="屏幕草稿预览" />
+        <span style="flex:1;opacity:0.85">已截取当前屏幕 + 批注笔迹</span>
+        <button class="btn" id="btn-ask-drop-img" style="padding:2px 6px;font-size:11px" title="移除附图，仅发送纯文字">×</button>
+      </div>
+      <div id="ask-modes">
+        <button class="mode-chip active" data-mode="explain">讲解</button>
+        <button class="mode-chip" data-mode="check_careless">查马虎</button>
+        <button class="mode-chip" data-mode="hint">给提示</button>
+        <button class="mode-chip" data-mode="chat">自由问答</button>
+        <span style="margin-left:auto;font-size:10px;opacity:0.5">Enter 发送</span>
+      </div>
+      <div id="ask-input-wrap">
+        <textarea id="ask-input" placeholder="输入自定义提示词（例如：只讲红圈里的节点电压方程怎么列）..."></textarea>
+        <button class="btn ask" id="btn-ask-send">发送</button>
+      </div>
+    </div>
   </div>
 
   <div id="toast"></div>
@@ -640,8 +921,17 @@ export class FloatingOverlayManager {
     const cursorDot = document.getElementById('cursor-dot');
     const toastEl = document.getElementById('toast');
     const saveBtn = document.getElementById('btn-save');
+    const subjSelect = document.getElementById('subject-select');
+    const newSubjBox = document.getElementById('new-subj-box');
+    const newSubjInput = document.getElementById('new-subj-input');
+    const newSubjOk = document.getElementById('btn-new-subj-ok');
+    const newSubjCancel = document.getElementById('btn-new-subj-cancel');
     const dpr = window.devicePixelRatio || 1;
     let frozenBgDataUrl = null;
+    let subjectsList = Array.isArray(cfg.subjects) && cfg.subjects.length ? cfg.subjects : [{ id: cfg.subjectId, name: cfg.subjectName, short: cfg.subjectName }];
+    let selectedSubjectId = cfg.subjectId;
+    let selectedSubjectName = cfg.subjectName;
+    let userPickedSubject = false;
 
     freezeBtn.addEventListener('click', async () => {
       if (frozenBgDataUrl) {
@@ -670,7 +960,72 @@ export class FloatingOverlayManager {
     });
 
     function updateSaveLabel(name) { saveBtn.textContent = '存至「' + name + '」'; }
-    updateSaveLabel(cfg.subjectName);
+    function renderSubjectOptions() {
+      subjSelect.innerHTML = '';
+      for (const s of subjectsList) {
+        const opt = document.createElement('option');
+        opt.value = s.id;
+        opt.textContent = s.name;
+        subjSelect.appendChild(opt);
+      }
+      const addOpt = document.createElement('option');
+      addOpt.value = '__new__';
+      addOpt.textContent = '+ 新建其他科目…';
+      subjSelect.appendChild(addOpt);
+
+      const exists = subjectsList.some((s) => s.id === selectedSubjectId);
+      if (!exists && subjectsList.length > 0) {
+        selectedSubjectId = subjectsList[0].id;
+        selectedSubjectName = subjectsList[0].name;
+      }
+      subjSelect.value = selectedSubjectId;
+      updateSaveLabel(selectedSubjectName);
+    }
+    renderSubjectOptions();
+
+    function closeNewSubjBox() {
+      newSubjBox.style.display = 'none';
+      subjSelect.style.display = 'inline-block';
+      subjSelect.value = selectedSubjectId;
+      newSubjInput.value = '';
+    }
+    async function confirmNewSubject() {
+      const name = (newSubjInput.value || '').trim();
+      if (!name) { closeNewSubjBox(); return; }
+      try {
+        const res = await bridge.createOverlaySubject(name);
+        if (res && res.ok && res.subject) {
+          if (Array.isArray(res.subjects) && res.subjects.length) subjectsList = res.subjects;
+          selectedSubjectId = res.subject.id;
+          selectedSubjectName = res.subject.name;
+          userPickedSubject = true;
+          renderSubjectOptions();
+        }
+      } catch {}
+      closeNewSubjBox();
+    }
+    subjSelect.addEventListener('change', () => {
+      if (subjSelect.value === '__new__') {
+        subjSelect.style.display = 'none';
+        newSubjBox.style.display = 'inline-flex';
+        setTimeout(() => newSubjInput.focus(), 20);
+        return;
+      }
+      const found = subjectsList.find((s) => s.id === subjSelect.value);
+      if (found) {
+        selectedSubjectId = found.id;
+        selectedSubjectName = found.name;
+        userPickedSubject = true;
+        updateSaveLabel(selectedSubjectName);
+      }
+    });
+    newSubjOk.addEventListener('click', () => void confirmNewSubject());
+    newSubjCancel.addEventListener('click', closeNewSubjBox);
+    newSubjInput.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') void confirmNewSubject();
+      if (e.key === 'Escape') closeNewSubjBox();
+    });
 
     let W = window.innerWidth, H = window.innerHeight;
     canvas.width = Math.round(W * dpr);
@@ -922,7 +1277,9 @@ export class FloatingOverlayManager {
         bgTintRgba: getTintRgba(),
         hasStrokes: strokes.length > 0,
         closeAfter,
-        frozenBgDataUrl
+        frozenBgDataUrl,
+        targetSubjectId: selectedSubjectId,
+        targetSubjectName: selectedSubjectName
       });
     }
 
@@ -936,7 +1293,16 @@ export class FloatingOverlayManager {
       }
     });
 
-    bridge.onOverlaySubject((info) => updateSaveLabel(info.subjectName));
+    bridge.onOverlaySubject((info) => {
+      if (Array.isArray(info.subjects) && info.subjects.length) {
+        subjectsList = info.subjects;
+      }
+      if (!userPickedSubject) {
+        selectedSubjectId = info.subjectId;
+        selectedSubjectName = info.subjectName;
+      }
+      renderSubjectOptions();
+    });
     bridge.onOverlayRequestExitSave(() => submitSave(true));
 
     bridge.onOverlayComposite((data) => {
@@ -947,7 +1313,13 @@ export class FloatingOverlayManager {
       function fail(reason) {
         if (failed) return;
         failed = true;
-        bridge.sendCompositeDone({ mergedDataUrl: null, closeAfter: data.closeAfter, error: reason });
+        bridge.sendCompositeDone({
+          mergedDataUrl: null,
+          closeAfter: data.closeAfter,
+          targetSubjectId: data.targetSubjectId,
+          targetSubjectName: data.targetSubjectName,
+          error: reason
+        });
       }
       function tryMerge() {
         if (failed) return;
@@ -966,7 +1338,12 @@ export class FloatingOverlayManager {
           // 保持 1:1 顶部对齐（透明画布高度比物理屏小 2px，不拉伸错位）
           const drawInkH = inkImg.naturalHeight ? Math.min(out.height, inkImg.naturalHeight) : out.height;
           octx.drawImage(inkImg, 0, 0, out.width, drawInkH);
-          bridge.sendCompositeDone({ mergedDataUrl: out.toDataURL('image/png'), closeAfter: data.closeAfter });
+          bridge.sendCompositeDone({
+            mergedDataUrl: out.toDataURL('image/png'),
+            closeAfter: data.closeAfter,
+            targetSubjectId: data.targetSubjectId,
+            targetSubjectName: data.targetSubjectName
+          });
         } catch (err) {
           fail(err && err.message ? err.message : 'canvas_export_failed');
         }
@@ -980,11 +1357,291 @@ export class FloatingOverlayManager {
     });
 
     let tTimer = null;
-    bridge.onOverlayToast((msg) => {
+    function showLocalToast(msg) {
       toastEl.textContent = msg;
       toastEl.style.opacity = '1';
       if (tTimer) clearTimeout(tTimer);
       tTimer = setTimeout(() => { toastEl.style.opacity = '0'; }, 2200);
+    }
+    bridge.onOverlayToast((msg) => showLocalToast(msg));
+
+    // ==================== 悬浮窗内「截图问AI」完整交互 ====================
+    const askPanel = document.getElementById('ask-panel');
+    const askHeader = document.getElementById('ask-header');
+    const askTitleEl = document.getElementById('ask-title');
+    const askMessagesEl = document.getElementById('ask-messages');
+    const askPreviewRow = document.getElementById('ask-preview-row');
+    const askPreviewImg = document.getElementById('ask-preview-img');
+    const askInput = document.getElementById('ask-input');
+    const askSendBtn = document.getElementById('btn-ask-send');
+    const askAiBtn = document.getElementById('btn-ask-ai');
+
+    let askPendingImage = null;
+    let askMode = 'explain';
+    let askActiveReqId = null;
+    let askStreamingBubble = null;
+    let askStreamText = '';
+    let askStreamThinking = '';
+    let askHasUserMsg = false;
+
+    const askModeDefaults = {
+      explain: '请结合画面中我圈出/标注的内容，清晰讲解解题思路与关键步骤。',
+      check_careless: '请仔细核对画面中我写的过程，指出最先出现的符号、计算或思路马虎点。',
+      hint: '我在这里卡住了，请只给我下一步切入思路提示，先别直接剧透完整答案。',
+      chat: '请结合画面回答我的问题：'
+    };
+
+    function escapeHtml(s) {
+      return String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
+
+    function renderSimpleMarkdown(md) {
+      const src = String(md || '');
+      const fenceRe = new RegExp('(\\\\x60\\\\x60\\\\x60[\\\\s\\\\S]*?\\\\x60\\\\x60\\\\x60)', 'g');
+      const blocks = src.split(fenceRe);
+      return blocks.map((blk, i) => {
+        if (i % 2 === 1) {
+          const code = blk
+            .replace(new RegExp('^\\\\x60\\\\x60\\\\x60[^\\\\n]*\\\\n?'), '')
+            .replace(new RegExp('\\\\x60\\\\x60\\\\x60$'), '');
+          return '<pre><code>' + escapeHtml(code) + '</code></pre>';
+        }
+        let html = escapeHtml(blk);
+        html = html.replace(/\\$\\$([\\s\\S]*?)\\$\\$/g, '<div class="math-block">$1</div>');
+        html = html.replace(/\\\\\\[([\\s\\S]*?)\\\\\\]/g, '<div class="math-block">$1</div>');
+        html = html.replace(/\\$([^$\\n]+?)\\$/g, '<span class="math-inline">$1</span>');
+        html = html.replace(/\\\\\\(([^)\\n]+?)\\\\\\)/g, '<span class="math-inline">$1</span>');
+        html = html.replace(/((?:^\\|.+\\|\\s*$\\n?){2,})/gm, (tbl) => {
+          const rows = tbl.trim().split('\\n').map((r) => r.trim()).filter(Boolean);
+          if (rows.length < 2 || !/^\\|[\\s:|\\-]+\\|$/.test(rows[1])) return tbl;
+          const parseRow = (r) => r.replace(/^\\||\\|$/g, '').split('|').map((c) => c.trim());
+          const head = parseRow(rows[0]).map((c) => '<th>' + c + '</th>').join('');
+          const body = rows.slice(2).map((r) => '<tr>' + parseRow(r).map((c) => '<td>' + c + '</td>').join('') + '</tr>').join('');
+          return '<table><thead><tr>' + head + '</tr></thead><tbody>' + body + '</tbody></table>';
+        });
+        html = html.replace(/^###\\s+(.+)$/gm, '<h3>$1</h3>');
+        html = html.replace(/^##\\s+(.+)$/gm, '<h2>$1</h2>');
+        html = html.replace(/^#\\s+(.+)$/gm, '<h1>$1</h1>');
+        html = html.replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');
+        html = html.replace(new RegExp('\\\\x60([^\\\\x60\\\\n]+)\\\\x60', 'g'), '<code>$1</code>');
+        html = html.replace(/^\\s*[-*]\\s+(.+)$/gm, '<li>$1</li>');
+        html = html.replace(/(<li>[\\s\\S]*?<\\/li>)/g, '<ul>$1</ul>');
+        html = html.replace(/<\\/ul>\\s*<ul>/g, '');
+        html = html.replace(/\\n/g, '<br/>');
+        return html;
+      }).join('');
+    }
+
+    function setAskPreview(dataUrl) {
+      askPendingImage = dataUrl || null;
+      if (askPendingImage) {
+        askPreviewImg.src = askPendingImage;
+        askPreviewRow.classList.add('has-img');
+      } else {
+        askPreviewImg.src = '';
+        askPreviewRow.classList.remove('has-img');
+      }
+    }
+
+    async function captureScreenWithInk() {
+      const bgDataUrl = frozenBgDataUrl || (await bridge.requestFreezeFrame());
+      const inkDataUrl = canvas.toDataURL('image/png');
+      if (!bgDataUrl) return inkDataUrl;
+      return new Promise((resolve) => {
+        const bgImg = new Image();
+        const inkImg = new Image();
+        let loaded = 0;
+        const done = () => {
+          loaded++;
+          if (loaded < 2) return;
+          try {
+            const out = document.createElement('canvas');
+            out.width = bgImg.naturalWidth || canvas.width;
+            out.height = bgImg.naturalHeight || canvas.height;
+            const octx = out.getContext('2d');
+            octx.drawImage(bgImg, 0, 0, out.width, out.height);
+            const tint = getTintRgba();
+            if (tint) { octx.fillStyle = tint; octx.fillRect(0, 0, out.width, out.height); }
+            const drawInkH = inkImg.naturalHeight ? Math.min(out.height, inkImg.naturalHeight) : out.height;
+            octx.drawImage(inkImg, 0, 0, out.width, drawInkH);
+            resolve(out.toDataURL('image/png'));
+          } catch {
+            resolve(bgDataUrl);
+          }
+        };
+        bgImg.onload = done;
+        inkImg.onload = done;
+        bgImg.onerror = () => resolve(inkDataUrl);
+        inkImg.onerror = () => resolve(bgDataUrl);
+        bgImg.src = bgDataUrl;
+        inkImg.src = inkDataUrl;
+      });
+    }
+
+    async function openAskPanelWithCapture(prefillDefault) {
+      const prevPanelVisible = askPanel.classList.contains('open');
+      if (prevPanelVisible) askPanel.style.opacity = '0';
+      askAiBtn.textContent = '截取中...';
+      try {
+        const snap = await captureScreenWithInk();
+        setAskPreview(snap);
+      } finally {
+        askAiBtn.textContent = '✨ 截图问AI';
+        askPanel.style.opacity = '1';
+      }
+      askTitleEl.textContent = '✨ 屏幕草稿伴学 · ' + selectedSubjectName;
+      askPanel.classList.add('open');
+      bridge.focusOverlayCanvas();
+      if (prefillDefault && !askInput.value.trim()) {
+        askInput.value = askModeDefaults[askMode] || askModeDefaults.explain;
+      }
+      setTimeout(() => {
+        askInput.focus();
+        if (prefillDefault) askInput.select();
+      }, 30);
+    }
+
+    askAiBtn.addEventListener('click', () => void openAskPanelWithCapture(true));
+    document.getElementById('btn-ask-recap').addEventListener('click', () => void openAskPanelWithCapture(false));
+    document.getElementById('btn-ask-drop-img').addEventListener('click', () => setAskPreview(null));
+    document.getElementById('btn-ask-close').addEventListener('click', () => askPanel.classList.remove('open'));
+    document.getElementById('btn-ask-clear').addEventListener('click', () => {
+      askMessagesEl.innerHTML = '<div style="font-size:12px;opacity:0.65;text-align:center;padding:18px 8px">已清屏，随时重截画面或继续追问～</div>';
+      askHasUserMsg = false;
+    });
+
+    document.querySelectorAll('.mode-chip').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        document.querySelectorAll('.mode-chip').forEach((c) => c.classList.remove('active'));
+        chip.classList.add('active');
+        const prevDefault = askModeDefaults[askMode];
+        askMode = chip.dataset.mode || 'explain';
+        if (!askInput.value.trim() || askInput.value.trim() === prevDefault) {
+          askInput.value = askModeDefaults[askMode] || '';
+          askInput.focus();
+          askInput.select();
+        }
+      });
+    });
+
+    // 拖动悬浮问答窗
+    let draggingAsk = false, ax = 0, ay = 0, aL = 0, aT = 0;
+    askHeader.addEventListener('mousedown', (e) => {
+      if (e.target.closest('button')) return;
+      draggingAsk = true;
+      const r = askPanel.getBoundingClientRect();
+      askPanel.style.right = 'auto';
+      askPanel.style.left = r.left + 'px';
+      askPanel.style.top = r.top + 'px';
+      aL = r.left; aT = r.top; ax = e.clientX; ay = e.clientY;
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!draggingAsk) return;
+      askPanel.style.left = Math.max(8, Math.min(window.innerWidth - 120, aL + e.clientX - ax)) + 'px';
+      askPanel.style.top = Math.max(8, Math.min(window.innerHeight - 80, aT + e.clientY - ay)) + 'px';
+    });
+    window.addEventListener('mouseup', () => { draggingAsk = false; });
+
+    function renderStreamingBubble() {
+      if (!askStreamingBubble) return;
+      let html = '';
+      if (askStreamThinking) {
+        html += '<details class="ask-think"><summary>思考过程（点击展开）</summary><pre>' + escapeHtml(askStreamThinking) + '</pre></details>';
+      }
+      if (askStreamText) {
+        html += '<div class="ask-md">' + renderSimpleMarkdown(askStreamText) + '</div>';
+      } else {
+        html += '<div style="opacity:0.7;font-size:12px">导师正在思考与解答中...</div>';
+      }
+      askStreamingBubble.innerHTML = html;
+      askMessagesEl.scrollTop = askMessagesEl.scrollHeight;
+    }
+
+    async function sendAskMessage() {
+      if (askActiveReqId) {
+        bridge.stopOverlayMentor(askActiveReqId);
+        askActiveReqId = null;
+        askSendBtn.textContent = '发送';
+        return;
+      }
+      const txt = (askInput.value || '').trim() || (askPendingImage ? askModeDefaults[askMode] : '');
+      if (!txt) return;
+
+      if (!askHasUserMsg) {
+        askMessagesEl.innerHTML = '';
+        askHasUserMsg = true;
+      }
+
+      const imgToSend = askPendingImage;
+      const userDiv = document.createElement('div');
+      userDiv.className = 'ask-msg user';
+      userDiv.innerHTML = (imgToSend ? '<img class="thumb" src="' + imgToSend + '" />' : '') + '<div>' + escapeHtml(txt).replace(/\\n/g, '<br/>') + '</div>';
+      askMessagesEl.appendChild(userDiv);
+
+      const aiDiv = document.createElement('div');
+      aiDiv.className = 'ask-msg assistant';
+      aiDiv.innerHTML = '<div style="opacity:0.7;font-size:12px">导师正在分析画面并思考中...</div>';
+      askMessagesEl.appendChild(aiDiv);
+      askMessagesEl.scrollTop = askMessagesEl.scrollHeight;
+
+      askInput.value = '';
+      setAskPreview(null);
+
+      const reqId = 'ov_' + Date.now().toString(36);
+      askActiveReqId = reqId;
+      askStreamingBubble = aiDiv;
+      askStreamText = '';
+      askStreamThinking = '';
+      askSendBtn.textContent = '停止';
+
+      const res = await bridge.askOverlayMentor({
+        requestId: reqId,
+        mode: askMode,
+        userText: txt,
+        imageDataUrl: imgToSend,
+        subjectId: selectedSubjectId,
+        subjectName: selectedSubjectName
+      });
+      if (!res || !res.accepted) {
+        askActiveReqId = null;
+        askSendBtn.textContent = '发送';
+        aiDiv.innerHTML = '<div style="color:#fda4af">发送失败：' + escapeHtml((res && res.error) || '未知错误') + '</div>';
+      }
+    }
+
+    askSendBtn.addEventListener('click', () => void sendAskMessage());
+    askInput.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        void sendAskMessage();
+      }
+    });
+
+    bridge.onOverlayAiStream((ev) => {
+      if (!ev || ev.requestId !== askActiveReqId) return;
+      if (ev.type === 'thinking' && ev.text) {
+        askStreamThinking += ev.text;
+        renderStreamingBubble();
+      } else if (ev.type === 'delta' && ev.text) {
+        askStreamText += ev.text;
+        renderStreamingBubble();
+      } else if (ev.type === 'error') {
+        askStreamText += '\\n\\n**报错**：' + (ev.error || '请求失败');
+        renderStreamingBubble();
+        askActiveReqId = null;
+        askSendBtn.textContent = '发送';
+      } else if (ev.type === 'done') {
+        if (!askStreamText.trim()) {
+          askStreamText = '（已完成回复，可在主窗口查看完整记录）';
+        }
+        renderStreamingBubble();
+        askActiveReqId = null;
+        askSendBtn.textContent = '发送';
+      }
     });
   </script>
 </body>
@@ -1117,7 +1774,9 @@ export class FloatingOverlayManager {
           bgDataUrl,
           inkDataUrl: req.inkDataUrl,
           bgTintRgba: req.bgTintRgba,
-          closeAfter: req.closeAfter
+          closeAfter: req.closeAfter,
+          targetSubjectId: req.targetSubjectId,
+          targetSubjectName: req.targetSubjectName
         })
       } else {
         this.clearSaveLock()

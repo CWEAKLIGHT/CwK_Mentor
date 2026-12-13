@@ -387,6 +387,50 @@ export const SettingsModal: React.FC = () => {
 
                 {/* AI 记忆读写权限 */}
                 <div className="pt-4 border-t space-y-3.5" style={{ borderColor: 'var(--border-subtle)' }}>
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-sm font-medium">最大输出 Token（maxTokens）</div>
+                      <div className="text-xs opacity-60 mt-0.5">
+                        推理模型（DeepSeek / Gemini 思考版等）建议 ≥ 16384，防止思考过程耗尽额度导致正文为空
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {[8192, 16384, 32768].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() =>
+                            setDraft((d) => ({ ...d, api: { ...d.api, maxTokens: preset } }))
+                          }
+                          className={`px-2 py-1 rounded-lg text-xs border transition ${
+                            (draft.api.maxTokens || 16384) === preset
+                              ? 'bg-sky-500/18 border-sky-500/50 text-sky-600 dark:text-sky-300 font-semibold'
+                              : 'opacity-70 hover:opacity-100'
+                          }`}
+                          style={
+                            (draft.api.maxTokens || 16384) !== preset
+                              ? { borderColor: 'var(--border-subtle)' }
+                              : undefined
+                          }
+                        >
+                          {preset / 1024}K
+                        </button>
+                      ))}
+                      <input
+                        type="number"
+                        min={1024}
+                        max={65536}
+                        step={1024}
+                        value={draft.api.maxTokens || 16384}
+                        onChange={(e) => {
+                          const v = Math.max(1024, Math.min(65536, Number(e.target.value) || 16384))
+                          setDraft((d) => ({ ...d, api: { ...d.api, maxTokens: v } }))
+                        }}
+                        className="w-20 px-2 py-1 rounded-lg border text-xs bg-transparent outline-none text-center"
+                        style={{ borderColor: 'var(--border-subtle)' }}
+                      />
+                    </div>
+                  </div>
                   <div className="flex items-center justify-between">
                     <div>
                       <div className="text-sm font-medium">允许 AI 查看、修改并保存历史记录</div>

@@ -133,9 +133,11 @@ export type ActivityCalendarMap = Record<string, Record<SubjectId, DailySubjectA
 
 export interface PinnedCard {
   id: string
+  draftVersion?: number
   x: number
   y: number
   width: number
+  height?: number
   title: string
   markdown: string
   createdAt: number
@@ -143,12 +145,14 @@ export interface PinnedCard {
 
 export interface CanvasImageItem {
   id: string
+  draftVersion?: number
   x: number
   y: number
   width: number
   height: number
   assetName: string // saved under vault/assets/
   caption?: string
+  locked?: boolean
 }
 
 export interface ProblemAttachment {
@@ -202,6 +206,7 @@ export interface StudyRecord {
   canvasImages: CanvasImageItem[]
   activeDraftVersion: number
   draftVersionCount: number
+  draftNames?: Record<number, string>
   mastery: MasteryLevel
   review: ReviewSchedule
   messages: ChatMessage[]

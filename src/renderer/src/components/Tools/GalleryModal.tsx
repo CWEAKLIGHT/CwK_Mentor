@@ -31,13 +31,20 @@ export const GalleryModal: React.FC = () => {
   const [selectedDate, setSelectedDate] = useState<string>('ALL')
   const [checkedIds, setCheckedIds] = useState<string[]>([])
   const [previewSrc, setPreviewSrc] = useState<{ src: string; caption: string } | null>(null)
+  const [viewSubjectId, setViewSubjectId] = useState<string>('')
+
+  const subjects = settings.subjects?.length ? settings.subjects : DEFAULT_SUBJECTS
+  const effectiveSubjectId = viewSubjectId || activeRecord?.subject || subjects[0]?.id || 'circuits'
+  const currentSubject = subjects.find((s) => s.id === effectiveSubjectId) || subjects[0]
 
   useEffect(() => {
     if (activeModal === 'gallery') {
+      const initSubj = activeRecord?.subject || subjects[0]?.id || 'circuits'
+      setViewSubjectId(initSubj)
       setSelectedDate('ALL')
       setCheckedIds([])
       setPreviewSrc(null)
-      void refreshGallery()
+      void refreshGallery(initSubj)
     }
   }, [activeModal, activeRecord?.subject, refreshGallery])
 
@@ -65,9 +72,6 @@ export const GalleryModal: React.FC = () => {
   }, [galleryItems, selectedDate])
 
   if (activeModal !== 'gallery') return null
-
-  const subjects = settings.subjects?.length ? settings.subjects : DEFAULT_SUBJECTS
-  const currentSubject = subjects.find((s) => s.id === activeRecord?.subject) || subjects[0]
 
   const toggleCheck = (id: string) => {
     setCheckedIds((prev) =>
@@ -141,14 +145,27 @@ export const GalleryModal: React.FC = () => {
           <div className="flex items-center gap-2.5 min-w-0">
             <Images className="w-4 h-4 text-sky-500 shrink-0" />
             <span className="text-sm font-semibold">全屏批注图库</span>
-            <span
-              className="px-2.5 py-0.5 rounded-full text-xs font-medium text-white shrink-0"
+            <select
+              value={currentSubject.id}
+              onChange={(e) => {
+                const nextSubj = e.target.value
+                setViewSubjectId(nextSubj)
+                setSelectedDate('ALL')
+                setCheckedIds([])
+                void refreshGallery(nextSubj)
+              }}
+              className="px-2.5 py-0.5 rounded-full text-xs font-medium text-white outline-none cursor-pointer shrink-0"
               style={{ backgroundColor: currentSubject.color }}
+              title="切换查看不同科目的批注图库"
             >
-              {currentSubject.name}
-            </span>
+              {subjects.map((s) => (
+                <option key={s.id} value={s.id} className="text-slate-900 bg-white">
+                  {s.name}
+                </option>
+              ))}
+            </select>
             <span className="text-xs opacity-55 truncate">
-              仅显示当前科目图库，与其他科目独立隔离
+              可切换查看任意科目图库，支持多选置入画布或发给导师
             </span>
           </div>
           <button

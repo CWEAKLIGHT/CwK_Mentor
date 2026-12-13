@@ -18,9 +18,12 @@ import {
   RotateCw,
   Trash2,
   ZoomIn,
-  ZoomOut
+  ZoomOut,
+  Pencil,
+  Lock
 } from 'lucide-react'
 import type { CanvasImageItem, CanvasStamp, Stroke, StrokePoint } from '../../../../shared/types'
+import { isItemInDraftVersion } from '../../../../shared/draftIsolation'
 import { getPenMappedAction, resolvePenButtons } from '../../../../shared/penButton'
 import { useAppStore } from '../../store/useAppStore'
 import { drawStampSymbol, getStampHitRadius } from './circuitSymbols'
@@ -141,12 +144,14 @@ export const InkCanvas: React.FC = () => {
   const setActiveModal = useAppStore((s) => s.setActiveModal)
   const createNewDraftVersion = useAppStore((s) => s.createNewDraftVersion)
   const switchDraftVersion = useAppStore((s) => s.switchDraftVersion)
+  const renameDraftVersion = useAppStore((s) => s.renameDraftVersion)
   const deleteDraftVersion = useAppStore((s) => s.deleteDraftVersion)
-  const sendMentor = useAppStore((s) => s.sendMentor)
+  const prepareMentorPrompt = useAppStore((s) => s.prepareMentorPrompt)
   const showToast = useAppStore((s) => s.showToast)
   const registerCanvasSnapshotFn = useAppStore((s) => s.registerCanvasSnapshotFn)
-  const updatePinnedCardPos = useAppStore((s) => s.updatePinnedCardPos)
+  const updatePinnedCard = useAppStore((s) => s.updatePinnedCard)
   const removePinnedCard = useAppStore((s) => s.removePinnedCard)
+  const setCanvasViewport = useAppStore((s) => s.setCanvasViewport)
 
   const containerRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -156,6 +161,44 @@ export const InkCanvas: React.FC = () => {
   const imageElementsRef = useRef<Map<string, HTMLImageElement>>(new Map())
 
   const [viewport, setViewport] = useState<Viewport>({ x: 0, y: 0, scale: 1 })
+  useEffect(() => {
+    const syncViewport = () => {
+      setCanvasViewport({
+        x: viewport.x,
+        y: viewport.y,
+        scale: viewport.scale,
+        width: containerRef.current?.clientWidth || 960,
+        height: containerRef.current?.clientHeight || 640
+      })
+    }
+    syncViewport()
+    const el = containerRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(syncViewport)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [viewport, setCanvasViewport])
+
+  // 专为数位板笔优化的画布中心锚点缩放（无滚轮也能一键放大/缩小/复位）
+  const zoomCanvasBy = useCallback((factor: number) => {
+    setViewport((prev) => {
+      const nextScale = Math.max(0.35, Math.min(4, Number((prev.scale * factor).toFixed(3))))
+      if (Math.abs(nextScale - prev.scale) < 0.001) return prev
+      const cx = (containerRef.current?.clientWidth || 900) / 2
+      const cy = (containerRef.current?.clientHeight || 600) / 2
+      const worldX = (cx - prev.x) / prev.scale
+      const worldY = (cy - prev.y) / prev.scale
+      return {
+        scale: nextScale,
+        x: cx - worldX * nextScale,
+        y: cy - worldY * nextScale
+      }
+    })
+  }, [])
+
+  const resetCanvasView = useCallback(() => {
+    setViewport({ x: 0, y: 0, scale: 1 })
+  }, [])
   const [spacePressed, setSpacePressed] = useState(false)
   const [hoverWorld, setHoverWorld] = useState<{ x: number; y: number } | null>(null)
   const [selectedRegion, setSelectedRegion] = useState<RegionRect | null>(null)
@@ -163,6 +206,16 @@ export const InkCanvas: React.FC = () => {
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null)
   const [penPopoverOpen, setPenPopoverOpen] = useState(false)
   const [cursorVisible, setCursorVisible] = useState(false)
+  const [editingDraftVer, setEditingDraftVer] = useState<number | null>(null)
+  const [editingDraftName, setEditingDraftName] = useState('')
+
+  // 切换笔记/科目或切换草稿版本时，清空上个草稿的选中状态，避免手柄与选区跨草稿残留
+  useEffect(() => {
+    setSelectedRegion(null)
+    setSelectedStampId(null)
+    setSelectedImageId(null)
+    setEditingDraftVer(null)
+  }, [activeRecord?.id, activeRecord?.activeDraftVersion])
 
   // 实时交互 refs（零延迟绘制，不阻塞 React render）
   const activeStrokeRef = useRef<Stroke | null>(null)
@@ -197,6 +250,21 @@ export const InkCanvas: React.FC = () => {
       return {
         x: (clientX - rect.left - viewport.x) / viewport.scale,
         y: (clientY - rect.top - viewport.y) / viewport.scale
+      }
+    },
+    [viewport]
+  )
+
+  const resolveDropWorld = useCallback(
+    (clientX: number, clientY: number) => {
+      const rect = canvasRef.current?.getBoundingClientRect()
+      if (!rect) return { x: 0, y: 0, inside: false }
+      const inside =
+        clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom
+      return {
+        x: (clientX - rect.left - viewport.x) / viewport.scale,
+        y: (clientY - rect.top - viewport.y) / viewport.scale,
+        inside
       }
     },
     [viewport]
@@ -357,24 +425,29 @@ export const InkCanvas: React.FC = () => {
     ctx.translate(viewport.x, viewport.y)
     ctx.scale(viewport.scale, viewport.scale)
 
+    const activeVer = activeRecord.activeDraftVersion
+
     for (const ci of activeRecord.canvasImages) {
+      if (!isItemInDraftVersion(ci, activeVer)) continue
       const img = imageElementsRef.current.get(ci.assetName)
       if (img) {
         ctx.drawImage(img, ci.x, ci.y, ci.width, ci.height)
-        const isSel = ci.id === selectedImageId
-        ctx.strokeStyle = isSel
-          ? '#0ea5e9'
-          : isInkTheme
-            ? 'rgba(255,255,255,0.18)'
-            : 'rgba(15,23,42,0.18)'
-        ctx.lineWidth = (isSel ? 2 : 1) / viewport.scale
-        if (isSel) ctx.setLineDash([6 / viewport.scale, 4 / viewport.scale])
-        ctx.strokeRect(ci.x, ci.y, ci.width, ci.height)
-        if (isSel) ctx.setLineDash([])
+        // 锁定状态完全隐藏边框与虚线，方便在图上专注圈画
+        if (!ci.locked) {
+          const isSel = ci.id === selectedImageId
+          ctx.strokeStyle = isSel
+            ? '#0ea5e9'
+            : isInkTheme
+              ? 'rgba(255,255,255,0.18)'
+              : 'rgba(15,23,42,0.18)'
+          ctx.lineWidth = (isSel ? 2 : 1) / viewport.scale
+          if (isSel) ctx.setLineDash([6 / viewport.scale, 4 / viewport.scale])
+          ctx.strokeRect(ci.x, ci.y, ci.width, ci.height)
+          if (isSel) ctx.setLineDash([])
+        }
       }
     }
 
-    const activeVer = activeRecord.activeDraftVersion
     const pressureSens = settings.canvas.pressureSensitivity
     const stampColor = isInkTheme ? '#e2e8f0' : '#0f172a'
 
@@ -508,11 +581,16 @@ export const InkCanvas: React.FC = () => {
         e.preventDefault()
         deleteCanvasStamp(selectedStampId)
         setSelectedStampId(null)
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedImageId) {
-        e.preventDefault()
-        pushUndoSnapshot()
-        removeCanvasImage(selectedImageId)
-        setSelectedImageId(null)
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedImageId && activeRecord) {
+        const selImg = activeRecord.canvasImages.find(
+          (ci) => ci.id === selectedImageId && isItemInDraftVersion(ci, activeRecord.activeDraftVersion)
+        )
+        if (selImg && !selImg.locked) {
+          e.preventDefault()
+          pushUndoSnapshot()
+          removeCanvasImage(selectedImageId)
+          setSelectedImageId(null)
+        }
       } else if (e.key === 'Escape') {
         if (selectedRegion) setSelectedRegion(null)
         if (selectedStampId) setSelectedStampId(null)
@@ -567,8 +645,9 @@ export const InkCanvas: React.FC = () => {
       const visibleStamps = activeRecord.stamps.filter(
         (st) => (st.layer === 'draft' && st.draftVersion === activeVer) || (showAnnotations && st.layer === 'annotation')
       )
+      const visibleCanvasImages = activeRecord.canvasImages.filter((ci) => isItemInDraftVersion(ci, activeVer))
 
-      if (!region && visibleStrokes.length === 0 && visibleStamps.length === 0 && activeRecord.canvasImages.length === 0) {
+      if (!region && visibleStrokes.length === 0 && visibleStamps.length === 0 && visibleCanvasImages.length === 0) {
         return null
       }
 
@@ -598,7 +677,7 @@ export const InkCanvas: React.FC = () => {
           maxX = Math.max(maxX, st.x + r)
           maxY = Math.max(maxY, st.y + r)
         }
-        for (const ci of activeRecord.canvasImages) {
+        for (const ci of visibleCanvasImages) {
           minX = Math.min(minX, ci.x)
           minY = Math.min(minY, ci.y)
           maxX = Math.max(maxX, ci.x + ci.width)
@@ -628,7 +707,7 @@ export const InkCanvas: React.FC = () => {
       ctx.scale(scale, scale)
       ctx.translate(-minX, -minY)
 
-      for (const ci of activeRecord.canvasImages) {
+      for (const ci of visibleCanvasImages) {
         const img = imageElementsRef.current.get(ci.assetName)
         if (img) ctx.drawImage(img, ci.x, ci.y, ci.width, ci.height)
       }
@@ -730,8 +809,11 @@ export const InkCanvas: React.FC = () => {
   const findCanvasImageAtWorld = useCallback(
     (wx: number, wy: number): CanvasImageItem | null => {
       if (!activeRecord) return null
+      const activeVer = activeRecord.activeDraftVersion
       for (let i = activeRecord.canvasImages.length - 1; i >= 0; i--) {
         const ci = activeRecord.canvasImages[i]
+        if (!isItemInDraftVersion(ci, activeVer)) continue
+        if (ci.locked) continue
         if (wx >= ci.x && wx <= ci.x + ci.width && wy >= ci.y && wy <= ci.y + ci.height) {
           return ci
         }
@@ -1020,7 +1102,8 @@ export const InkCanvas: React.FC = () => {
     }
     setSelectedRegion(null)
     setTool('pen')
-    await sendMentor(action, promptMap[action], [{ dataUrl: snap, label: '局部框选手写草稿' }])
+    prepareMentorPrompt(action, promptMap[action], [{ dataUrl: snap, label: '局部框选手写草稿' }])
+    showToast('已带框选草稿填入消息栏，可修改提示词后按 Enter 发送')
   }
 
   const regionToolbarPos = selectedRegion
@@ -1072,19 +1155,68 @@ export const InkCanvas: React.FC = () => {
           {Array.from({ length: activeRecord.draftVersionCount }, (_, i) => i + 1).map((v) => {
             const active = v === activeRecord.activeDraftVersion
             const canDelete = activeRecord.draftVersionCount > 1
+            const draftLabel = activeRecord.draftNames?.[v]?.trim() || `草稿 V${v}`
+            const isEditing = editingDraftVer === v
+            const startRename = () => {
+              setEditingDraftVer(v)
+              setEditingDraftName(activeRecord.draftNames?.[v] || `草稿 V${v}`)
+            }
+            const commitRename = () => {
+              if (editingDraftVer === v) {
+                const trimmed = editingDraftName.trim()
+                renameDraftVersion(v, trimmed === `草稿 V${v}` ? '' : trimmed)
+                setEditingDraftVer(null)
+              }
+            }
             return (
               <div
                 key={v}
-                onClick={() => switchDraftVersion(v)}
-                className={`group relative h-full pl-3 ${canDelete ? 'pr-2' : 'pr-3'} text-xs flex items-center gap-1.5 cursor-pointer transition shrink-0 ${
+                onClick={() => {
+                  if (!isEditing) switchDraftVersion(v)
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation()
+                  startRename()
+                }}
+                className={`group relative h-full pl-3 ${canDelete ? 'pr-1.5' : 'pr-2'} text-xs flex items-center gap-1 cursor-pointer transition shrink-0 ${
                   active
                     ? 'font-semibold text-sky-600 dark:text-sky-300'
                     : 'opacity-55 hover:opacity-95'
                 }`}
-                title={`切换到第 ${v} 版草稿`}
+                title={`切换到「${draftLabel}」（双击或点铅笔重命名）`}
               >
-                <span>草稿 V{v}</span>
-                {canDelete && (
+                {isEditing ? (
+                  <input
+                    autoFocus
+                    value={editingDraftName}
+                    onChange={(e) => setEditingDraftName(e.target.value)}
+                    onClick={(e) => e.stopPropagation()}
+                    onBlur={commitRename}
+                    onKeyDown={(e) => {
+                      e.stopPropagation()
+                      if (e.key === 'Enter') commitRename()
+                      if (e.key === 'Escape') setEditingDraftVer(null)
+                    }}
+                    className="w-24 px-1.5 py-0.5 text-xs rounded border border-sky-400/70 bg-transparent outline-none"
+                    maxLength={24}
+                  />
+                ) : (
+                  <>
+                    <span className="max-w-[120px] truncate">{draftLabel}</span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        startRename()
+                      }}
+                      className="p-0.5 rounded hover:bg-slate-500/15 opacity-0 group-hover:opacity-75 hover:!opacity-100 transition"
+                      title={`重命名「${draftLabel}」`}
+                    >
+                      <Pencil className="w-2.5 h-2.5" />
+                    </button>
+                  </>
+                )}
+                {canDelete && !isEditing && (
                   <button
                     type="button"
                     onClick={(e) => {
@@ -1092,7 +1224,7 @@ export const InkCanvas: React.FC = () => {
                       deleteDraftVersion(v)
                     }}
                     className="p-0.5 rounded hover:bg-rose-500/15 hover:text-rose-500 opacity-45 group-hover:opacity-100 transition"
-                    title={`删除草稿 V${v}`}
+                    title={`删除「${draftLabel}」`}
                   >
                     <X className="w-3 h-3" />
                   </button>
@@ -1111,13 +1243,46 @@ export const InkCanvas: React.FC = () => {
             <Plus className="w-3.5 h-3.5" />
             <span>新草稿</span>
           </button>
+
+          {/* 右侧画布缩放快捷控件（专为数位板笔设计，无滚轮也能轻松调节画布大小） */}
+          <div
+            className="ml-auto flex items-center gap-0.5 pl-2 shrink-0"
+            title="调节画布缩放比例（数位板笔点击 - / + 即可缩放，点百分比复位 100%）"
+          >
+            <button
+              type="button"
+              onClick={() => zoomCanvasBy(0.85)}
+              className="w-6 h-6 rounded-md border flex items-center justify-center text-sm font-semibold opacity-75 hover:opacity-100 hover:bg-slate-500/12 transition"
+              style={{ borderColor: 'var(--border-subtle)' }}
+              title="缩小画布"
+            >
+              −
+            </button>
+            <button
+              type="button"
+              onClick={resetCanvasView}
+              className="min-w-[44px] h-6 px-1.5 rounded-md text-[11px] font-mono opacity-75 hover:opacity-100 hover:bg-slate-500/12 transition"
+              title="点击重置画布缩放为 100% 并回到原点"
+            >
+              {Math.round(viewport.scale * 100)}%
+            </button>
+            <button
+              type="button"
+              onClick={() => zoomCanvasBy(1.18)}
+              className="w-6 h-6 rounded-md border flex items-center justify-center text-sm font-semibold opacity-75 hover:opacity-100 hover:bg-slate-500/12 transition"
+              style={{ borderColor: 'var(--border-subtle)' }}
+              title="放大画布"
+            >
+              +
+            </button>
+          </div>
         </div>
       )}
 
       {/* 画布主体区域 */}
       <div ref={containerRef} className="relative flex-1 min-h-0 overflow-hidden">
-        {/* 顶部可折叠多图题干区（无图时零占位） */}
-        <ProblemDock />
+        {/* 顶部可折叠多图题干区（无图时零占位；支持点击居中放置与按住拖拽定位放置） */}
+        <ProblemDock resolveDropWorld={resolveDropWorld} />
 
         {/* 主压感手写画布（进入绘画区自动隐藏系统鼠标，改为 OneNote 风格笔尖点） */}
         <canvas
@@ -1225,15 +1390,19 @@ export const InkCanvas: React.FC = () => {
           )}
         </div>
 
-      {/* 钉在画布上的 AI 公式参考卡片（可拖动） */}
-      {activeRecord?.pinnedCards.map((card) => (
-        <PinnedFormulaCard
-          key={card.id}
-          card={card}
-          onMove={(x, y) => updatePinnedCardPos(card.id, x, y)}
-          onRemove={() => removePinnedCard(card.id)}
-        />
-      ))}
+      {/* 钉在画布上的 AI 要点/公式卡片（世界坐标：按当前草稿版本独立，完全跟随画布平移与缩放） */}
+      {activeRecord?.pinnedCards
+        .filter((card) => isItemInDraftVersion(card, activeRecord.activeDraftVersion))
+        .map((card) => (
+          <PinnedFormulaCard
+            key={card.id}
+            card={card}
+            viewport={viewport}
+            onBeforeMutate={pushUndoSnapshot}
+            onUpdate={(patch) => updatePinnedCard(card.id, patch)}
+            onRemove={() => removePinnedCard(card.id)}
+          />
+        ))}
 
       {/* 局部框选发 AI 悬浮快捷栏 */}
       {selectedRegion && selectedRegion.w > 20 && selectedRegion.h > 20 && regionToolbarPos && (
@@ -1356,8 +1525,10 @@ export const InkCanvas: React.FC = () => {
         )
       })()}
 
-      {/* 画布题目图专属操作手柄（始终可见、位于图片外侧不挡书写：拖动 / 缩放 / 删除） */}
-      {activeRecord?.canvasImages.map((ci) => {
+      {/* 画布题目图专属操作手柄（按当前草稿版本独立显示，位于图片外侧不挡书写：拖动 / 缩放 / 删除） */}
+      {activeRecord?.canvasImages
+        .filter((ci) => isItemInDraftVersion(ci, activeRecord.activeDraftVersion))
+        .map((ci) => {
         const screenX = ci.x * viewport.scale + viewport.x
         const screenY = ci.y * viewport.scale + viewport.y
         const screenW = ci.width * viewport.scale
@@ -1411,9 +1582,35 @@ export const InkCanvas: React.FC = () => {
           window.addEventListener('pointermove', onMove)
           window.addEventListener('pointerup', onUp)
         }
+        if (ci.locked) {
+          return (
+            <button
+              key={ci.id}
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation()
+                updateCanvasImage(ci.id, { locked: false })
+                setSelectedImageId(ci.id)
+                showToast('已解锁图片，可自由拖动 / 缩放 / 删除')
+              }}
+              className="absolute z-20 w-6 h-6 rounded-lg border shadow-sm backdrop-blur-sm flex items-center justify-center opacity-55 hover:opacity-100 hover:scale-105 transition select-none"
+              style={{
+                left: screenX + screenW - 26,
+                top: screenY + screenH - 26,
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-secondary)'
+              }}
+              title="图片已锁定（点击一下解锁）"
+            >
+              <Lock className="w-3 h-3" />
+            </button>
+          )
+        }
         return (
           <React.Fragment key={ci.id}>
-            {/* 图片顶部外侧迷你控制条（拖动 / 放大 / 缩小 / 删除） */}
+            {/* 图片顶部外侧迷你控制条（拖动 / 放大 / 缩小 / 锁定 / 删除） */}
             <div
               className="absolute z-20 flex items-center gap-1 px-2 py-0.5 rounded-t-xl rounded-b-md border shadow-sm backdrop-blur-sm text-[11px] select-none"
               style={{
@@ -1448,6 +1645,18 @@ export const InkCanvas: React.FC = () => {
                 title="缩小图片"
               >
                 <ZoomOut className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  updateCanvasImage(ci.id, { locked: true })
+                  if (selectedImageId === ci.id) setSelectedImageId(null)
+                  showToast('图片已锁定（仅留右下角小锁键，点击即可解锁）')
+                }}
+                className="p-0.5 rounded hover:bg-amber-500/20 text-amber-500/90 hover:text-amber-400"
+                title="锁定图片（隐藏工具栏与边框，防止误触；锁定后仅在右下角留解锁小键）"
+              >
+                <Lock className="w-3 h-3" />
               </button>
               <button
                 type="button"
@@ -1707,55 +1916,173 @@ export const InkCanvas: React.FC = () => {
 }
 
 const PinnedFormulaCard: React.FC<{
-  card: { id: string; x: number; y: number; width: number; title: string; markdown: string }
-  onMove: (x: number, y: number) => void
+  card: { id: string; x: number; y: number; width: number; height?: number; title: string; markdown: string }
+  viewport: Viewport
+  onBeforeMutate: () => void
+  onUpdate: (patch: { x?: number; y?: number; width?: number; height?: number }) => void
   onRemove: () => void
-}> = ({ card, onMove, onRemove }) => {
-  const dragRef = useRef<{ dragging: boolean; sx: number; sy: number; ox: number; oy: number }>({
-    dragging: false,
-    sx: 0,
-    sy: 0,
-    ox: 0,
-    oy: 0
-  })
+}> = ({ card, viewport, onBeforeMutate, onUpdate, onRemove }) => {
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const cardWidth = Math.max(280, card.width || 380)
+
+  const startMove = (e: React.PointerEvent) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    onBeforeMutate()
+    const sx = e.clientX
+    const sy = e.clientY
+    const ox = card.x
+    const oy = card.y
+    const sc = Math.max(0.25, viewport.scale || 1)
+    const onMove = (ev: PointerEvent) => {
+      onUpdate({
+        x: Math.round(ox + (ev.clientX - sx) / sc),
+        y: Math.round(oy + (ev.clientY - sy) / sc)
+      })
+    }
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
+
+  const startResize = (e: React.PointerEvent) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    onBeforeMutate()
+    const sx = e.clientX
+    const sy = e.clientY
+    const ow = cardWidth
+    const oh = card.height || bodyRef.current?.offsetHeight || 260
+    const sc = Math.max(0.25, viewport.scale || 1)
+    const onMove = (ev: PointerEvent) => {
+      const nextW = Math.max(280, Math.min(920, Math.round(ow + (ev.clientX - sx) / sc)))
+      const nextH = Math.max(120, Math.min(900, Math.round(oh + (ev.clientY - sy) / sc)))
+      onUpdate({ width: nextW, height: nextH })
+    }
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
+
+  const stepWidth = (delta: number) => {
+    onBeforeMutate()
+    onUpdate({ width: Math.max(280, Math.min(920, cardWidth + delta)) })
+  }
 
   return (
     <div
-      className="absolute z-20 rounded-xl border shadow-md backdrop-blur-md"
+      className="absolute z-20 rounded-xl border shadow-lg backdrop-blur-md flex flex-col"
       style={{
-        left: card.x,
-        top: card.y,
-        width: card.width,
-        backgroundColor: 'var(--bg-surface)',
+        left: card.x * viewport.scale + viewport.x,
+        top: card.y * viewport.scale + viewport.y,
+        width: cardWidth,
+        transform: `scale(${viewport.scale})`,
+        transformOrigin: 'top left',
+        backgroundColor: 'var(--bg-elevated)',
         borderColor: 'var(--border-subtle)',
         color: 'var(--text-primary)'
       }}
+      onPointerDown={(e) => e.stopPropagation()}
+      onPointerUp={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
     >
+      {/* 顶部标题栏：左侧拖动区与右侧按钮完全分离，杜绝拦截点击 */}
       <div
-        className="flex items-center justify-between px-2.5 py-1.5 border-b cursor-move text-xs font-medium select-none"
-        style={{ borderColor: 'var(--border-subtle)' }}
-        onPointerDown={(e) => {
-          e.currentTarget.setPointerCapture(e.pointerId)
-          dragRef.current = { dragging: true, sx: e.clientX, sy: e.clientY, ox: card.x, oy: card.y }
+        className="flex items-center justify-between gap-2 px-2.5 py-1.5 border-b text-xs font-medium select-none rounded-t-xl"
+        style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-surface)' }}
+      >
+        <div
+          onPointerDown={startMove}
+          className="flex-1 min-w-0 flex items-center gap-1.5 cursor-move opacity-85 hover:opacity-100 py-0.5"
+          title="按住拖动卡片位置（跟随画布平移与缩放）"
+        >
+          <span className="opacity-50 tracking-tighter shrink-0">⋮⋮</span>
+          <span className="truncate">{card.title || '导师要点'}</span>
+        </div>
+
+        <div
+          className="flex items-center gap-0.5 shrink-0"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              stepWidth(-60)
+            }}
+            className="p-1 rounded hover:bg-slate-500/15 opacity-70 hover:opacity-100"
+            title="缩窄卡片"
+          >
+            <ZoomOut className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              stepWidth(60)
+            }}
+            className="p-1 rounded hover:bg-slate-500/15 opacity-70 hover:opacity-100"
+            title="加宽卡片"
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              onRemove()
+            }}
+            className="p-1 rounded hover:bg-rose-500/20 text-rose-500/80 hover:text-rose-500 transition"
+            title="删除这张钉在画布的卡片"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* 卡片正文：完整 Markdown + KaTeX 渲染，带滚动防裁切 */}
+      <div
+        ref={bodyRef}
+        className="px-3.5 py-2.5 overflow-y-auto overflow-x-auto select-text"
+        style={{
+          height: card.height ? `${card.height}px` : undefined,
+          maxHeight: card.height ? undefined : '520px'
         }}
-        onPointerMove={(e) => {
-          if (!dragRef.current.dragging) return
-          onMove(
-            dragRef.current.ox + (e.clientX - dragRef.current.sx),
-            dragRef.current.oy + (e.clientY - dragRef.current.sy)
-          )
-        }}
-        onPointerUp={() => {
-          dragRef.current.dragging = false
+        onWheel={(e) => {
+          // 按住 Ctrl 时交给画布缩放；普通滚轮且内容可滚动时仅滚动卡片内部
+          if (e.ctrlKey || e.metaKey) return
+          const el = bodyRef.current
+          if (!el) return
+          if (el.scrollHeight > el.clientHeight + 2 || el.scrollWidth > el.clientWidth + 2) {
+            e.stopPropagation()
+          }
         }}
       >
-        <span className="truncate">{card.title}</span>
-        <button onClick={onRemove} className="p-0.5 rounded hover:bg-slate-500/15 opacity-60 hover:opacity-100">
-          <X className="w-3.5 h-3.5" />
-        </button>
-      </div>
-      <div className="px-2.5 py-2 max-h-52 overflow-y-auto text-xs select-text">
         <MarkdownMath content={card.markdown} />
+      </div>
+
+      {/* 右下角拉伸手柄（可自由拖拽调整宽/高，双击恢复自动高度） */}
+      <div
+        onPointerDown={startResize}
+        onDoubleClick={(e) => {
+          e.stopPropagation()
+          onBeforeMutate()
+          onUpdate({ height: undefined })
+        }}
+        className="absolute right-0.5 bottom-0.5 w-4 h-4 cursor-nwse-resize flex items-end justify-end p-0.5 opacity-50 hover:opacity-100"
+        title="拖动调整卡片大小（双击恢复自适应高度）"
+      >
+        <svg viewBox="0 0 12 12" className="w-3 h-3 text-slate-400">
+          <path d="M10 2L2 10M10 6L6 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+        </svg>
       </div>
     </div>
   )

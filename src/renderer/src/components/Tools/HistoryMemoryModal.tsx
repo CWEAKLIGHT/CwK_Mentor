@@ -12,6 +12,7 @@ import {
   Save
 } from 'lucide-react'
 import { DEFAULT_SUBJECTS, type StudyRecord, type SubjectId, type VectorSearchHit } from '../../../../shared/types'
+import { resolveSubjectId } from '../../../../shared/draftIsolation'
 import { useAppStore } from '../../store/useAppStore'
 
 export const HistoryMemoryModal: React.FC = () => {
@@ -45,14 +46,15 @@ export const HistoryMemoryModal: React.FC = () => {
 
   useEffect(() => {
     if (activeModal === 'history' && activeRecord) {
+      const subjectList = settings.subjects?.length ? settings.subjects : DEFAULT_SUBJECTS
       setEditTitle(activeRecord.title)
-      setEditSubject(activeRecord.subject)
+      setEditSubject(resolveSubjectId(activeRecord.subject, subjectList))
       setEditTags(activeRecord.tags.join(', '))
       setEditPitfalls(activeRecord.pitfalls.join('\n'))
       setEditSummary(activeRecord.summary)
       setEditProblemText(activeRecord.problemText)
     }
-  }, [activeModal, activeRecord?.id, activeRecord?.updatedAt])
+  }, [activeModal, activeRecord?.id, activeRecord?.updatedAt, settings.subjects])
 
   if (activeModal !== 'history') return null
 

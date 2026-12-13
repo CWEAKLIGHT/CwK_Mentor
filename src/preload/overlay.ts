@@ -35,8 +35,21 @@ contextBridge.exposeInMainWorld('cwkOverlay', {
   ballMiddleClick: () => ipcRenderer.send('cwk:ball-middle-click'),
 
   // 全屏透明画布
-  onOverlaySubject: (cb: (info: { subjectId: string; subjectName: string }) => void) => {
-    const h = (_e: Electron.IpcRendererEvent, info: { subjectId: string; subjectName: string }) => cb(info)
+  onOverlaySubject: (
+    cb: (info: {
+      subjectId: string
+      subjectName: string
+      subjects?: Array<{ id: string; name: string; short: string; color: string }>
+    }) => void
+  ) => {
+    const h = (
+      _e: Electron.IpcRendererEvent,
+      info: {
+        subjectId: string
+        subjectName: string
+        subjects?: Array<{ id: string; name: string; short: string; color: string }>
+      }
+    ) => cb(info)
     ipcRenderer.on('cwk:overlay-subject', h)
     return () => ipcRenderer.removeListener('cwk:overlay-subject', h)
   },
@@ -46,7 +59,14 @@ contextBridge.exposeInMainWorld('cwkOverlay', {
     return () => ipcRenderer.removeListener('cwk:overlay-request-exit-save', h)
   },
   onOverlayComposite: (
-    cb: (data: { bgDataUrl: string; inkDataUrl: string; bgTintRgba: string; closeAfter: boolean }) => void
+    cb: (data: {
+      bgDataUrl: string
+      inkDataUrl: string
+      bgTintRgba: string
+      closeAfter: boolean
+      targetSubjectId?: string
+      targetSubjectName?: string
+    }) => void
   ) => {
     const h = (_e: Electron.IpcRendererEvent, data: any) => cb(data)
     ipcRenderer.on('cwk:overlay-composite', h)
@@ -63,8 +83,37 @@ contextBridge.exposeInMainWorld('cwkOverlay', {
     hasStrokes: boolean
     closeAfter: boolean
     frozenBgDataUrl?: string | null
+    targetSubjectId?: string
+    targetSubjectName?: string
   }) => ipcRenderer.send('cwk:overlay-save-submit', req),
+  createOverlaySubject: (name: string) =>
+    ipcRenderer.invoke('cwk:overlay-create-subject', name) as Promise<{
+      ok: boolean
+      subject?: { id: string; name: string; short: string; color: string }
+      subjects?: Array<{ id: string; name: string; short: string; color: string }>
+      error?: string
+    }>,
   requestFreezeFrame: () => ipcRenderer.invoke('cwk:overlay-freeze-frame') as Promise<string | null>,
-  sendCompositeDone: (payload: { mergedDataUrl: string | null; closeAfter: boolean; error?: string }) =>
-    ipcRenderer.send('cwk:overlay-composite-done', payload)
+  focusOverlayCanvas: () => ipcRenderer.send('cwk:overlay-focus'),
+  askOverlayMentor: (req: {
+    requestId: string
+    mode: 'chat' | 'explain' | 'check_careless' | 'hint'
+    userText: string
+    imageDataUrl?: string | null
+    subjectId?: string
+    subjectName?: string
+  }) => ipcRenderer.invoke('cwk:overlay-ask-mentor', req) as Promise<{ accepted: boolean; recordId?: string; error?: string }>,
+  stopOverlayMentor: (requestId: string) => ipcRenderer.send('cwk:overlay-stop-mentor', requestId),
+  onOverlayAiStream: (cb: (ev: any) => void) => {
+    const h = (_e: Electron.IpcRendererEvent, ev: any) => cb(ev)
+    ipcRenderer.on('cwk:overlay-ai-stream', h)
+    return () => ipcRenderer.removeListener('cwk:overlay-ai-stream', h)
+  },
+  sendCompositeDone: (payload: {
+    mergedDataUrl: string | null
+    closeAfter: boolean
+    targetSubjectId?: string
+    targetSubjectName?: string
+    error?: string
+  }) => ipcRenderer.send('cwk:overlay-composite-done', payload)
 })

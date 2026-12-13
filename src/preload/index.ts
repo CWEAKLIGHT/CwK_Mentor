@@ -50,6 +50,10 @@ export interface CwkApiBridge {
 
   saveAsset(dataUrl: string, prefix?: string): Promise<string>
   readAsset(assetName: string): Promise<string | null>
+  openImageViewer(payload: {
+    title?: string
+    images: Array<{ src: string; label?: string }>
+  }): Promise<boolean>
 
   listRecords(subject?: SubjectId): Promise<StudyRecordSummary[]>
   getRecord(id: string): Promise<StudyRecord | null>
@@ -139,6 +143,7 @@ const api: CwkApiBridge = {
 
   saveAsset: (d, prefix) => ipcRenderer.invoke('cwk:save-asset', d, prefix),
   readAsset: (name) => ipcRenderer.invoke('cwk:read-asset', name),
+  openImageViewer: (payload) => ipcRenderer.invoke('cwk:open-image-viewer', payload),
 
   listRecords: (subj) => ipcRenderer.invoke('cwk:list-records', subj),
   getRecord: (id) => ipcRenderer.invoke('cwk:get-record', id),

@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect } from 'react'
+import React, { Suspense, lazy, useEffect, useState } from 'react'
 import {
   Pin,
   BookMarked,
@@ -7,7 +7,10 @@ import {
   SlidersHorizontal,
   CircleDot,
   LayoutGrid,
-  CalendarDays
+  CalendarDays,
+  Plus,
+  X,
+  Tag
 } from 'lucide-react'
 import { DEFAULT_SUBJECTS, type SubjectId } from '../../shared/types'
 import { useAppStore } from './store/useAppStore'
@@ -44,6 +47,9 @@ const SettingsModal = lazy(() =>
 export const App: React.FC = () => {
   const ready = useAppStore((s) => s.ready)
   const settings = useAppStore((s) => s.settings)
+  const records = useAppStore((s) => s.records)
+  const activeSubjectId = useAppStore((s) => s.activeSubjectId)
+  const openRecordIds = useAppStore((s) => s.openRecordIds)
   const activeRecord = useAppStore((s) => s.activeRecord)
   const activeModal = useAppStore((s) => s.activeModal)
   const heatmapOpen = useAppStore((s) => s.heatmapOpen)
@@ -60,11 +66,20 @@ export const App: React.FC = () => {
   const flushPendingSave = useAppStore((s) => s.flushPendingSave)
   const addProblemImage = useAppStore((s) => s.addProblemImage)
   const handleStreamEvent = useAppStore((s) => s.handleStreamEvent)
+  const switchSubject = useAppStore((s) => s.switchSubject)
   const openRecord = useAppStore((s) => s.openRecord)
+  const closeRecordTab = useAppStore((s) => s.closeRecordTab)
+  const createNewRecord = useAppStore((s) => s.createNewRecord)
+  const addRecordTag = useAppStore((s) => s.addRecordTag)
+  const removeRecordTag = useAppStore((s) => s.removeRecordTag)
   const refreshRecords = useAppStore((s) => s.refreshRecords)
+  const refreshSettings = useAppStore((s) => s.refreshSettings)
   const refreshGallery = useAppStore((s) => s.refreshGallery)
   const syncOverlaySubject = useAppStore((s) => s.syncOverlaySubject)
   const showToast = useAppStore((s) => s.showToast)
+
+  const [addingTag, setAddingTag] = useState(false)
+  const [newTagText, setNewTagText] = useState('')
 
   useEffect(() => {
     void init()
@@ -91,6 +106,7 @@ export const App: React.FC = () => {
       }
     })
     const offGal = window.cwk.onGalleryUpdated(() => {
+      void refreshSettings()
       void refreshGallery()
     })
     const offFlush = window.cwk.onFlushBeforeQuit(() => {
@@ -113,6 +129,7 @@ export const App: React.FC = () => {
     handleStreamEvent,
     addProblemImage,
     refreshRecords,
+    refreshSettings,
     refreshGallery,
     openRecord,
     flushPendingSave,
@@ -121,10 +138,10 @@ export const App: React.FC = () => {
 
   // 当科目或科目名称变动时，自动同步悬浮球目标科目并刷新该科目专属图库
   useEffect(() => {
-    if (!activeRecord) return
+    if (!ready) return
     syncOverlaySubject()
-    void refreshGallery()
-  }, [activeRecord?.subject, settings.subjects, syncOverlaySubject, refreshGallery])
+    void refreshGallery(activeSubjectId)
+  }, [ready, activeSubjectId, settings.subjects, syncOverlaySubject, refreshGallery])
 
   // 全局快捷键：Ctrl+K 唤出工具箱，Ctrl+V 剪贴板图片直接贴进题干
   useEffect(() => {
@@ -160,7 +177,10 @@ export const App: React.FC = () => {
 
   const isInk = settings.canvas.theme === 'ink'
   const subjects = settings.subjects?.length ? settings.subjects : DEFAULT_SUBJECTS
-  const currentSubject = subjects.find((s) => s.id === activeRecord?.subject) || subjects[0]
+  const currentSubject =
+    subjects.find((s) => s.id === activeSubjectId) ||
+    subjects.find((s) => s.id === activeRecord?.subject) ||
+    subjects[0]
 
   return (
     <div
@@ -200,11 +220,11 @@ export const App: React.FC = () => {
                     setActiveModal('settings', 'subjects')
                     return
                   }
-                  mutateActiveRecord((r) => ({ ...r, subject: e.target.value as SubjectId }), true)
+                  void switchSubject(e.target.value as SubjectId)
                 }}
                 className="text-xs font-medium bg-transparent outline-none cursor-pointer px-1.5 py-0.5 rounded-md hover:bg-slate-500/10"
                 style={{ color: currentSubject.color }}
-                title="切换当前科目（可在设置中自定义名称与新增科目）"
+                title="切换科目专属工作区（各科目独享独立的笔记与草稿；如需改单篇笔记所属科目可在历史记忆库中编辑）"
               >
                 {subjects.map((s) => (
                   <option key={s.id} value={s.id} className="text-slate-900">
@@ -286,6 +306,137 @@ export const App: React.FC = () => {
           </button>
         </div>
       </header>
+
+      {/* 笔记标签栏：左侧多篇笔记自由切换 + 新建笔记；右侧当前笔记 #知识标签 快捷区 */}
+      {ready && (
+        <div
+          className="h-8 px-2 border-b flex items-center justify-between gap-2 shrink-0 select-none"
+          style={{
+            backgroundColor: 'var(--bg-canvas)',
+            borderColor: 'var(--border-subtle)'
+          }}
+        >
+          {/* 左侧：已打开笔记多标签页 */}
+          <div className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto h-full py-1">
+            {openRecordIds.map((rid) => {
+              const isAct = activeRecord?.id === rid
+              const summary = records.find((r) => r.id === rid)
+              const tabTitle = isAct
+                ? activeRecord.title || '未命名笔记'
+                : summary?.title || '未命名笔记'
+              const tabSubjId = isAct ? activeRecord.subject : summary?.subject
+              const tabSubj = subjects.find((s) => s.id === tabSubjId) || subjects[0]
+              return (
+                <div
+                  key={rid}
+                  onClick={() => {
+                    if (!isAct) void openRecord(rid)
+                  }}
+                  className={`group flex items-center gap-1.5 h-6 pl-2.5 pr-1.5 rounded-lg border text-[11px] cursor-pointer transition shrink-0 max-w-[190px] ${
+                    isAct ? 'font-semibold shadow-xs' : 'opacity-65 hover:opacity-100 border-transparent hover:bg-slate-500/8'
+                  }`}
+                  style={
+                    isAct
+                      ? {
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-primary)'
+                        }
+                      : undefined
+                  }
+                  title={`[${tabSubj.name}] ${tabTitle}`}
+                >
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: tabSubj.color }}
+                  />
+                  <span className="truncate">{tabTitle}</span>
+                  {openRecordIds.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void closeRecordTab(rid)
+                      }}
+                      className="p-0.5 rounded hover:bg-rose-500/15 hover:text-rose-500 opacity-35 group-hover:opacity-100 transition shrink-0"
+                      title="关闭此笔记标签（不会删除历史档案）"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  )}
+                </div>
+              )
+            })}
+            <button
+              type="button"
+              onClick={() => void createNewRecord(currentSubject.id)}
+              className="flex items-center gap-0.5 h-6 px-2 rounded-lg text-[11px] opacity-65 hover:opacity-100 hover:bg-slate-500/10 transition shrink-0"
+              title={`在「${currentSubject.short || currentSubject.name}」下新建空白笔记标签页`}
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>新笔记</span>
+            </button>
+          </div>
+
+          {/* 右侧：当前笔记 #知识标签 快捷编辑 */}
+          {activeRecord && (
+            <div className="flex items-center gap-1 shrink-0 max-w-[42%] overflow-x-auto">
+              <Tag className="w-3 h-3 opacity-45 shrink-0" />
+              {activeRecord.tags.map((tag) => (
+                <span
+                  key={tag}
+                  className="group inline-flex items-center gap-0.5 h-5 px-1.5 rounded-md text-[10px] bg-sky-500/12 text-sky-600 dark:text-sky-300 shrink-0"
+                >
+                  <span>#{tag}</span>
+                  <button
+                    type="button"
+                    onClick={() => removeRecordTag(tag)}
+                    className="opacity-45 hover:opacity-100 hover:text-rose-500"
+                    title={`移除标签 #${tag}`}
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </span>
+              ))}
+              {addingTag ? (
+                <input
+                  autoFocus
+                  value={newTagText}
+                  onChange={(e) => setNewTagText(e.target.value)}
+                  onBlur={() => {
+                    if (newTagText.trim()) addRecordTag(newTagText)
+                    setNewTagText('')
+                    setAddingTag(false)
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      if (newTagText.trim()) addRecordTag(newTagText)
+                      setNewTagText('')
+                      setAddingTag(false)
+                    } else if (e.key === 'Escape') {
+                      setNewTagText('')
+                      setAddingTag(false)
+                    }
+                  }}
+                  placeholder="标签回车..."
+                  maxLength={20}
+                  className="w-20 h-5 px-1.5 rounded-md text-[10px] border border-sky-400/70 bg-transparent outline-none"
+                />
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setAddingTag(true)}
+                  className="inline-flex items-center gap-0.5 h-5 px-1.5 rounded-md text-[10px] opacity-55 hover:opacity-100 hover:bg-slate-500/10 transition shrink-0"
+                  title="为当前笔记添加 #知识标签"
+                >
+                  <Plus className="w-2.5 h-2.5" />
+                  <span>标签</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 主工作区 */}
       <main className="flex-1 flex min-h-0 relative">

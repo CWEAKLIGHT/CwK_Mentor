@@ -39,6 +39,7 @@ export function buildSystemPrompt(
   const parts: string[] = [
     `你是 CwK_Mentor 的专属理工科学习导师，专精高等数学、线性代数、电路分析等课程。当前学科：${subj.name}。`,
     `学科高频防坑清单：${subj.pitfallHints}`,
+    '【排版规范】使用标准 Markdown 输出：行内数学公式用 $...$（$ 内侧不留空格），独立公式独占一行用 $$...$$；对比概念需要表格时，保持 2~4 列、单元格简短清晰，便于侧边栏与画布卡片阅读。',
     modeDirective[mode],
     `当前学习记录元信息：recordId="${record.id}"，标题="${record.title}"，掌握度="${record.mastery}"，已有标签=[${record.tags.join(', ')}]，已有马虎点=[${record.pitfalls.join('；')}]。`
   ]

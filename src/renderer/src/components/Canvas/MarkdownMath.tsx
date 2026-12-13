@@ -10,12 +10,22 @@ interface MarkdownMathProps {
 }
 
 /**
- * 兼容模型常见的 \[...\] 与 \(...\) LaTeX 分隔符，统一归一化为 $$...$$ 和 $...$
+ * 兼容模型常见的 \[...\] 与 \(...\) LaTeX 分隔符，统一归一化为 $$...$$ 和 $...$，
+ * 并修整行内 $ ... $ 首尾多余空格（避免 remark-math 拒解析），同时保护代码块不动。
  */
 function normalizeMathDelimiters(text: string): string {
-  return text
-    .replace(/\\\[([\s\S]*?)\\\]/g, (_m, inner) => `\n$$\n${inner.trim()}\n$$\n`)
-    .replace(/\\\(([\s\S]*?)\\\)/g, (_m, inner) => `$${inner.trim()}$`)
+  const segments = text.split(/(```[\s\S]*?```|`[^`\n]+`)/g)
+  return segments
+    .map((seg, idx) => {
+      // 奇数下标是代码段，保持原样
+      if (idx % 2 === 1) return seg
+      return seg
+        .replace(/\\\[([\s\S]*?)\\\]/g, (_m, inner) => `\n$$\n${inner.trim()}\n$$\n`)
+        .replace(/\\\(([\s\S]*?)\\\)/g, (_m, inner) => `$${inner.trim()}$`)
+        .replace(/\$([^\s$\n](?:[^$\n]*?[^\s$\n])?)\$/g, (_m, inner) => `$${inner}$`)
+        .replace(/\$\s+([^$\n]+?)\s+\$/g, (_m, inner) => `$${inner.trim()}$`)
+    })
+    .join('')
 }
 
 export const MarkdownMath: React.FC<MarkdownMathProps> = React.memo(({ content, className = '' }) => {
@@ -36,6 +46,11 @@ export const MarkdownMath: React.FC<MarkdownMathProps> = React.memo(({ content, 
             >
               {children}
             </a>
+          ),
+          table: ({ children, ...props }) => (
+            <div className="mentor-table-wrap">
+              <table {...props}>{children}</table>
+            </div>
           )
         }}
       >

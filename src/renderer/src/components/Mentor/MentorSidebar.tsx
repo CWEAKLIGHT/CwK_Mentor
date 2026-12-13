@@ -41,6 +41,8 @@ export const MentorSidebar: React.FC = () => {
   const streamingTools = useAppStore((s) => s.streamingTools)
   const pendingDraftImage = useAppStore((s) => s.pendingDraftImage)
   const pendingAttachments = useAppStore((s) => s.pendingAttachments)
+  const composerDraft = useAppStore((s) => s.composerDraft)
+  const captureCanvasSnapshot = useAppStore((s) => s.captureCanvasSnapshot)
   const galleryItems = useAppStore((s) => s.galleryItems)
 
   const sendMentor = useAppStore((s) => s.sendMentor)
@@ -55,12 +57,16 @@ export const MentorSidebar: React.FC = () => {
   const addProblemImage = useAppStore((s) => s.addProblemImage)
   const addCanvasImage = useAppStore((s) => s.addCanvasImage)
   const setPendingDraftImage = useAppStore((s) => s.setPendingDraftImage)
+  const addPendingAttachments = useAppStore((s) => s.addPendingAttachments)
   const removePendingAttachment = useAppStore((s) => s.removePendingAttachment)
+  const prepareMentorPrompt = useAppStore((s) => s.prepareMentorPrompt)
+  const clearComposerDraft = useAppStore((s) => s.clearComposerDraft)
   const openRecord = useAppStore((s) => s.openRecord)
   const updateSettings = useAppStore((s) => s.updateSettings)
   const showToast = useAppStore((s) => s.showToast)
 
   const [input, setInput] = useState('')
+  const [pendingMode, setPendingMode] = useState<MentorActionMode>('chat')
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({})
   const [compacting, setCompacting] = useState(false)
   const [batchMode, setBatchMode] = useState(false)
@@ -72,8 +78,24 @@ export const MentorSidebar: React.FC = () => {
   const [sidebarWidth, setSidebarWidth] = useState(settings.canvas.mentorWidth || 430)
   const [inputHeight, setInputHeight] = useState(112)
   const listRef = useRef<HTMLDivElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
   const lastFloatToggleAtRef = useRef(0)
   const suppressContextMenuUntilRef = useRef(0)
+
+  // 接收外部动作（「讲这题」/ 框选画布 / 截屏提问）填入可编辑提示词并自动聚焦
+  useEffect(() => {
+    if (!composerDraft) return
+    setInput(composerDraft.text)
+    setPendingMode(composerDraft.mode || 'chat')
+    clearComposerDraft()
+    requestAnimationFrame(() => {
+      const el = textareaRef.current
+      if (el) {
+        el.focus()
+        el.select()
+      }
+    })
+  }, [composerDraft, clearComposerDraft])
 
   useEffect(() => {
     if (settings.canvas.mentorWidth) {
@@ -163,19 +185,70 @@ export const MentorSidebar: React.FC = () => {
     window.addEventListener('pointerup', onUp)
   }
 
-  const handleSend = async (mode: MentorActionMode = 'chat', presetText?: string) => {
+  const handleSend = async (modeOverride?: MentorActionMode, presetText?: string) => {
+    const mode = modeOverride ?? pendingMode ?? 'chat'
     const raw = (presetText ?? input).trim()
-    const text = raw || (pendingAttachments.length > 0 ? '请结合附图清晰讲解并指出关键思路或易错点。' : '')
+    const hasImg = pendingAttachments.length > 0 || !!pendingDraftImage
+    const text = raw || (hasImg ? '请结合附图清晰讲解并指出关键思路或易错点。' : '')
     if (!text) return
-    if (!presetText) setInput('')
+    if (!presetText) {
+      setInput('')
+      setPendingMode('chat')
+    }
     await sendMentor(mode, text)
   }
 
+  const handleTextareaPaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    // 1. 优先从浏览器剪贴板直接读取图片文件（支持多图粘贴）
+    const items = Array.from(e.clipboardData?.items || [])
+    const imgItems = items.filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+    if (imgItems.length > 0) {
+      e.preventDefault()
+      const loaded: Array<{ dataUrl: string; label: string }> = []
+      for (const it of imgItems) {
+        const file = it.getAsFile()
+        if (!file) continue
+        const dataUrl = await new Promise<string | null>((resolve) => {
+          const reader = new FileReader()
+          reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null)
+          reader.onerror = () => resolve(null)
+          reader.readAsDataURL(file)
+        })
+        if (dataUrl) loaded.push({ dataUrl, label: '粘贴截图' })
+      }
+      if (loaded.length > 0) {
+        addPendingAttachments(loaded)
+        showToast(`已粘贴 ${loaded.length} 张截图到消息栏（可直接提问或点「放置画布」）`)
+      }
+      return
+    }
+
+    // 2. 兜底：若剪贴板无纯文本，通过 Electron 主进程读取系统剪贴板位图（兼容 QQ/微信/系统截图）
+    const plainText = e.clipboardData?.getData('text/plain') || ''
+    if (!plainText) {
+      const imgData = await window.cwk.readClipboardImage()
+      if (imgData) {
+        e.preventDefault()
+        addPendingAttachments([{ dataUrl: imgData, label: '粘贴截图' }])
+        showToast('已粘贴截图到消息栏（可直接提问或点「放置画布」）')
+      }
+    }
+  }
+
   const handleQuickCaptureAsk = async () => {
-    const dataUrl = await window.cwk.triggerCapture()
-    if (!dataUrl) return
-    await addProblemImage(dataUrl)
-    await sendMentor('explain', '这是我刚截下的题目/网课画面，请帮我理清核心考点并分步讲解。')
+    if (!captureCanvasSnapshot) {
+      showToast('草稿画布尚未就绪，请稍候再试')
+      return
+    }
+    const snap = await captureCanvasSnapshot()
+    if (!snap) {
+      showToast('当前草稿画布为空，先写两笔或放张题图再截取吧')
+      return
+    }
+    prepareMentorPrompt('chat', '请结合我当前的草稿画面，帮我分析思路或解答：', [
+      { dataUrl: snap, label: '当前草稿截图' }
+    ])
+    showToast('已截取当前草稿并填入消息栏，修改提示词后按 Enter 发送')
   }
 
   const toggleEngineQuick = async () => {
@@ -562,10 +635,10 @@ export const MentorSidebar: React.FC = () => {
           disabled={isStreaming}
           onClick={() => void handleQuickCaptureAsk()}
           className="flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl bg-violet-500/12 text-violet-700 dark:text-violet-300 hover:bg-violet-500/20 font-medium transition disabled:opacity-45"
-          title="框选网课/题目截图并立即讲解 (Alt+S)"
+          title="截取当前草稿画布画面，填入消息栏自由编辑提示词后提问"
         >
           <Camera className="w-3.5 h-3.5" />
-          <span>截屏即问</span>
+          <span>截草稿问</span>
         </button>
       </div>
 
@@ -584,11 +657,40 @@ export const MentorSidebar: React.FC = () => {
           </div>
         )}
 
-        {activeRecord.messages.map((msg) => {
+        {activeRecord.messages.map((msg, msgIdx) => {
           const isUser = msg.role === 'user'
           const isSystem = msg.role === 'system'
           const showThink = expandedThinking[msg.id]
           const isChecked = selectedMsgIds.includes(msg.id)
+
+          // 解析与当前消息关联的提问附图（用户消息取自身附图；AI 解答自动关联紧邻上一条用户提问附图，兜底取题干图）
+          let relatedImageNames: string[] = []
+          if (isUser) {
+            relatedImageNames = msg.images || []
+          } else if (!isSystem) {
+            for (let k = msgIdx - 1; k >= 0; k--) {
+              const prev = activeRecord.messages[k]
+              if (prev.role === 'user') {
+                relatedImageNames = prev.images || []
+                break
+              }
+            }
+            if (relatedImageNames.length === 0 && activeRecord.problemImages.length > 0) {
+              relatedImageNames = activeRecord.problemImages.map((p) => p.assetName)
+            }
+          }
+
+          const openRelatedFloatingImages = () => {
+            if (relatedImageNames.length === 0) return
+            void window.cwk.openImageViewer({
+              title: `${activeRecord.title || '提问附图'} · 独立悬浮对照窗`,
+              images: relatedImageNames.map((src, i) => ({
+                src,
+                label: `提问附图 #${i + 1}`
+              }))
+            })
+          }
+
           return (
             <div
               key={msg.id}
@@ -608,7 +710,7 @@ export const MentorSidebar: React.FC = () => {
               )}
 
               <div
-                className={`max-w-[94%] rounded-2xl px-3.5 py-2.5 border transition ${
+                className={`max-w-[94%] min-w-0 overflow-hidden rounded-2xl px-3.5 py-2.5 border transition ${
                   isChecked ? 'ring-2 ring-rose-500/60' : ''
                 } ${
                   isUser
@@ -648,20 +750,33 @@ export const MentorSidebar: React.FC = () => {
                 {renderToolBadges(msg.toolEvents)}
 
                 {isUser ? (
-                  <div
-                    className="whitespace-pre-wrap leading-relaxed"
-                    style={{ fontSize: 'var(--ui-font-size, 14px)' }}
-                  >
-                    {msg.content}
-                  </div>
+                  <>
+                    <div
+                      className="whitespace-pre-wrap leading-relaxed"
+                      style={{ fontSize: 'var(--ui-font-size, 14px)' }}
+                    >
+                      {msg.content}
+                    </div>
+                    {msg.images && msg.images.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={openRelatedFloatingImages}
+                        className="mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] bg-sky-500/15 text-sky-700 dark:text-sky-300 hover:bg-sky-500/25 transition"
+                        title="在独立置顶悬浮窗口中打开提问附图，方便对照解答观看"
+                      >
+                        <Images className="w-3 h-3" />
+                        <span>附带 {msg.images.length} 张图 · 悬浮看图</span>
+                      </button>
+                    )}
+                  </>
                 ) : (
                   <MarkdownMath content={msg.content} />
                 )}
 
-                {/* 单条气泡悬停操作：重新生成 / 钉到画布 / 删除此条 */}
+                {/* 单条气泡悬停操作：重新生成 / 悬浮看图 / 钉到画布 / 删除此条 */}
                 {!batchMode && (
                   <div
-                    className="mt-1.5 pt-1 border-t flex items-center justify-end gap-2.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition text-[11px]"
+                    className="mt-1.5 pt-1 border-t flex items-center justify-end gap-2.5 flex-wrap opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition text-[11px]"
                     style={{ borderColor: 'var(--border-subtle)' }}
                   >
                     {!isSystem && (
@@ -675,11 +790,31 @@ export const MentorSidebar: React.FC = () => {
                         <span>{isUser ? '重试' : '重新生成'}</span>
                       </button>
                     )}
+                    {!isSystem && relatedImageNames.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={openRelatedFloatingImages}
+                        className="flex items-center gap-1 opacity-80 hover:opacity-100 hover:text-violet-600 dark:hover:text-violet-300"
+                        title="弹出独立置顶悬浮窗口查看本次提问附图，方便边看解答边对照"
+                      >
+                        <Images className="w-3 h-3" />
+                        <span>
+                          悬浮看图{relatedImageNames.length > 1 ? `(${relatedImageNames.length})` : ''}
+                        </span>
+                      </button>
+                    )}
                     {!isUser && !isSystem && (
                       <button
-                        onClick={() => pinCardToCanvas('导师要点', msg.content.slice(0, 600))}
+                        onClick={() => {
+                          const firstLine = msg.content
+                            .split('\n')
+                            .map((l) => l.replace(/^[#>*\-\s`]+/, '').replace(/[*_`]+/g, '').trim())
+                            .find((l) => l.length > 0 && !l.startsWith('|'))
+                          const cardTitle = firstLine ? firstLine.slice(0, 22) : '导师要点'
+                          pinCardToCanvas(cardTitle, msg.content)
+                        }}
                         className="flex items-center gap-1 opacity-75 hover:opacity-100 hover:text-sky-600 dark:hover:text-sky-300"
-                        title="把这条公式/结论钉到画布上对照演算"
+                        title="把这条完整要点/公式钉到画布上对照演算"
                       >
                         <Pin className="w-3 h-3" />
                         <span>钉到画布</span>
@@ -705,7 +840,7 @@ export const MentorSidebar: React.FC = () => {
         {isStreaming && (
           <div className="flex flex-col items-start">
             <div
-              className="max-w-[94%] rounded-2xl px-3.5 py-2.5 border"
+              className="max-w-[94%] min-w-0 overflow-hidden rounded-2xl px-3.5 py-2.5 border"
               style={{
                 backgroundColor: 'var(--bg-elevated)',
                 borderColor: 'var(--border-subtle)'
@@ -803,28 +938,30 @@ export const MentorSidebar: React.FC = () => {
           }}
         >
           <textarea
+            ref={textareaRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            onPaste={(e) => void handleTextareaPaste(e)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault()
-                if (!isStreaming) void handleSend('chat')
+                if (!isStreaming) void handleSend()
               }
             }}
             style={{
               height: `${inputHeight}px`,
               fontSize: 'var(--ui-font-size, 14px)'
             }}
-            placeholder="在这里输入问题、让 AI 翻查历史错题或整理修改笔记…"
+            placeholder="输入问题，或直接 Ctrl+V 粘贴截图提问…"
             className="w-full resize-none bg-transparent px-3.5 pt-3 pb-1.5 outline-none leading-relaxed"
           />
 
           <div className="flex items-center justify-between gap-2 px-3 py-2">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 min-w-0">
               <button
                 type="button"
                 onClick={() => setActiveModal('gallery')}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium hover:bg-sky-500/10 hover:border-sky-500/40 transition"
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium hover:bg-sky-500/10 hover:border-sky-500/40 transition shrink-0"
                 style={{ borderColor: 'var(--border-subtle)' }}
                 title="打开当前科目的全屏批注图库（按日期分类，不同科目独立隔离）"
               >
@@ -836,7 +973,28 @@ export const MentorSidebar: React.FC = () => {
                   </span>
                 )}
               </button>
-              <span className="text-[11px] opacity-40 select-none hidden sm:inline">Enter 发送</span>
+              {pendingMode !== 'chat' && (
+                <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium bg-sky-500/15 text-sky-600 dark:text-sky-300 shrink-0">
+                  <span>
+                    {pendingMode === 'explain'
+                      ? '✨ 讲解'
+                      : pendingMode === 'check_careless'
+                        ? '🔍 查马虎'
+                        : '💡 启发提示'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPendingMode('chat')}
+                    className="opacity-60 hover:opacity-100"
+                    title="切回普通对话模式"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+              <span className="text-[11px] opacity-40 select-none hidden sm:inline truncate">
+                Enter 发送 · Ctrl+V 贴图
+              </span>
             </div>
             {isStreaming ? (
               <button
@@ -848,8 +1006,8 @@ export const MentorSidebar: React.FC = () => {
               </button>
             ) : (
               <button
-                onClick={() => void handleSend('chat')}
-                disabled={!input.trim() && pendingAttachments.length === 0}
+                onClick={() => void handleSend()}
+                disabled={!input.trim() && pendingAttachments.length === 0 && !pendingDraftImage}
                 className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 disabled:opacity-35 hover:opacity-90 text-xs font-medium transition"
               >
                 <Send className="w-3.5 h-3.5" />

@@ -14,6 +14,7 @@ import { logger } from './logger'
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
 
 let mainWindow: BrowserWindow | null = null
+let imageViewerWin: BrowserWindow | null = null
 let vault: VaultStore
 let mentor: MentorService
 let overlay: FloatingOverlayManager
@@ -296,13 +297,31 @@ function registerIpcHandlers(): void {
     return img.toDataURL()
   })
 
-  // ---- 图片资源 ----
+  // ---- 图片资源与独立悬浮看图窗口 ----
   ipcMain.handle('cwk:save-asset', (_e, dataUrl: string, prefix?: string) => {
     return vault.saveAssetDataUrl(dataUrl, prefix || 'img')
   })
   ipcMain.handle('cwk:read-asset', (_e, assetName: string) => {
     return vault.readAssetAsDataUrl(assetName)
   })
+  ipcMain.handle(
+    'cwk:open-image-viewer',
+    (_e, payload: { title?: string; images: Array<{ src: string; label?: string }> }) => {
+      const resolved: Array<{ dataUrl: string; label: string }> = []
+      for (const item of payload?.images || []) {
+        if (!item?.src) continue
+        const dataUrl = item.src.startsWith('data:')
+          ? item.src
+          : vault.readAssetAsDataUrl(item.src)
+        if (dataUrl) {
+          resolved.push({ dataUrl, label: item.label || '提问附图' })
+        }
+      }
+      if (resolved.length === 0) return false
+      openFloatingImageViewer(payload?.title || '提问附图 · 悬浮对照窗', resolved)
+      return true
+    }
+  )
 
   // ---- 学习记录自动持久化（支持正交画布增量保存防覆盖） ----
   ipcMain.handle('cwk:list-records', (_e, subject?: SubjectId) => vault.listRecords(subject))
@@ -417,7 +436,7 @@ app.whenReady().then(() => {
   const vaultRoot = resolveVaultRoot()
   vault = new VaultStore(vaultRoot, electronSecretCodec)
   mentor = new MentorService(vault)
-  overlay = new FloatingOverlayManager(vault, () => mainWindow)
+  overlay = new FloatingOverlayManager(vault, () => mainWindow, mentor)
 
   vault.startNoteMirrorWatcher((recordId) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -440,9 +459,207 @@ app.whenReady().then(() => {
   })
 })
 
+function openFloatingImageViewer(
+  winTitle: string,
+  images: Array<{ dataUrl: string; label: string }>
+): void {
+  const pushImages = (win: BrowserWindow) => {
+    if (win.isDestroyed()) return
+    win.setTitle(winTitle)
+    const js = `window.__setViewerImages && window.__setViewerImages(${JSON.stringify(images)});`
+    void win.webContents.executeJavaScript(js).catch(() => {})
+    if (win.isMinimized()) win.restore()
+    win.show()
+    win.focus()
+  }
+
+  if (imageViewerWin && !imageViewerWin.isDestroyed()) {
+    pushImages(imageViewerWin)
+    return
+  }
+
+  const iconPath = resolveAppIconPath()
+  const win = new BrowserWindow({
+    width: 740,
+    height: 540,
+    minWidth: 340,
+    minHeight: 260,
+    title: winTitle,
+    icon: iconPath,
+    alwaysOnTop: true,
+    autoHideMenuBar: true,
+    backgroundColor: '#12161d',
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true
+    }
+  })
+
+  win.setAlwaysOnTop(true, 'floating')
+  win.on('closed', () => {
+    if (imageViewerWin === win) imageViewerWin = null
+  })
+
+  const html = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100vw; height: 100vh;
+    overflow: hidden; background: #12161d; color: #e2e8f0;
+    font-family: "Segoe UI Variable", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    display: flex; flex-direction: column;
+  }
+  #toolbar {
+    height: 38px; padding: 0 12px; display: flex; align-items: center; gap: 8px;
+    background: #1a202c; border-bottom: 1px solid rgba(255,255,255,0.08);
+    font-size: 12px; flex-shrink: 0;
+  }
+  .btn {
+    border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.06);
+    color: #e2e8f0; border-radius: 7px; padding: 3px 9px; font-size: 12px;
+    cursor: pointer; transition: background 120ms ease;
+  }
+  .btn:hover { background: rgba(56, 189, 248, 0.22); border-color: rgba(56, 189, 248, 0.5); }
+  .btn:disabled { opacity: 0.35; cursor: default; }
+  #label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.85; }
+  #zoom-val { min-width: 44px; text-align: center; font-family: Consolas, monospace; opacity: 0.85; }
+  #stage {
+    flex: 1; position: relative; overflow: hidden; cursor: grab;
+    display: flex; align-items: center; justify-content: center;
+    background-image: radial-gradient(rgba(148,163,184,0.16) 1px, transparent 1px);
+    background-size: 20px 20px;
+  }
+  #stage.dragging { cursor: grabbing; }
+  #img {
+    max-width: none; max-height: none; transform-origin: center center;
+    box-shadow: 0 10px 34px rgba(0,0,0,0.45); border-radius: 6px;
+    pointer-events: none; will-change: transform;
+  }
+  #hint {
+    position: fixed; bottom: 8px; right: 12px; font-size: 11px; opacity: 0.45; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+  <div id="toolbar">
+    <button class="btn" id="btn-prev" title="上一张 (←)">‹</button>
+    <span id="counter">1 / 1</span>
+    <button class="btn" id="btn-next" title="下一张 (→)">›</button>
+    <span id="label">提问附图</span>
+    <button class="btn" id="btn-out" title="缩小">−</button>
+    <span id="zoom-val">适应</span>
+    <button class="btn" id="btn-in" title="放大">+</button>
+    <button class="btn" id="btn-fit" title="适应窗口大小">适应</button>
+    <button class="btn" id="btn-100" title="原始 100% 尺寸">1:1</button>
+  </div>
+  <div id="stage">
+    <img id="img" alt="提问附图" />
+  </div>
+  <div id="hint">滚轮/按钮缩放 · 拖拽平移 · 双击切换适应/原大 · 窗口默认置顶</div>
+  <script>
+    const imgEl = document.getElementById('img');
+    const stage = document.getElementById('stage');
+    const labelEl = document.getElementById('label');
+    const counterEl = document.getElementById('counter');
+    const zoomVal = document.getElementById('zoom-val');
+    const btnPrev = document.getElementById('btn-prev');
+    const btnNext = document.getElementById('btn-next');
+    let list = [];
+    let idx = 0;
+    let scale = 1;
+    let tx = 0, ty = 0;
+    let isFit = true;
+
+    function applyTransform() {
+      imgEl.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')';
+      zoomVal.textContent = Math.round(scale * 100) + '%';
+    }
+    function fitImage() {
+      const nw = imgEl.naturalWidth || 1;
+      const nh = imgEl.naturalHeight || 1;
+      const sw = Math.max(100, stage.clientWidth - 28);
+      const sh = Math.max(100, stage.clientHeight - 28);
+      scale = Math.min(1, sw / nw, sh / nh);
+      if (scale <= 0 || !isFinite(scale)) scale = 1;
+      tx = 0; ty = 0; isFit = true;
+      applyTransform();
+    }
+    function showIndex(i) {
+      if (!list.length) return;
+      idx = (i + list.length) % list.length;
+      const cur = list[idx];
+      counterEl.textContent = (idx + 1) + ' / ' + list.length;
+      labelEl.textContent = cur.label || '提问附图';
+      btnPrev.disabled = list.length <= 1;
+      btnNext.disabled = list.length <= 1;
+      imgEl.onload = fitImage;
+      imgEl.src = cur.dataUrl;
+    }
+    window.__setViewerImages = (items) => {
+      list = Array.isArray(items) ? items : [];
+      showIndex(0);
+    };
+    btnPrev.addEventListener('click', () => showIndex(idx - 1));
+    btnNext.addEventListener('click', () => showIndex(idx + 1));
+    document.getElementById('btn-in').addEventListener('click', () => { isFit = false; scale = Math.min(6, scale * 1.2); applyTransform(); });
+    document.getElementById('btn-out').addEventListener('click', () => { isFit = false; scale = Math.max(0.15, scale * 0.83); applyTransform(); });
+    document.getElementById('btn-fit').addEventListener('click', fitImage);
+    document.getElementById('btn-100').addEventListener('click', () => { isFit = false; scale = 1; tx = 0; ty = 0; applyTransform(); });
+
+    stage.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      isFit = false;
+      const factor = e.deltaY < 0 ? 1.14 : 0.88;
+      scale = Math.max(0.15, Math.min(6, scale * factor));
+      applyTransform();
+    }, { passive: false });
+
+    stage.addEventListener('dblclick', () => {
+      if (isFit) { isFit = false; scale = 1; tx = 0; ty = 0; applyTransform(); }
+      else { fitImage(); }
+    });
+
+    let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    stage.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      dragging = true; sx = e.clientX; sy = e.clientY; ox = tx; oy = ty;
+      stage.classList.add('dragging');
+      stage.setPointerCapture(e.pointerId);
+    });
+    stage.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      tx = ox + (e.clientX - sx);
+      ty = oy + (e.clientY - sy);
+      applyTransform();
+    });
+    const endDrag = () => { dragging = false; stage.classList.remove('dragging'); };
+    stage.addEventListener('pointerup', endDrag);
+    stage.addEventListener('pointercancel', endDrag);
+    window.addEventListener('resize', () => { if (isFit) fitImage(); });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft') showIndex(idx - 1);
+      else if (e.key === 'ArrowRight') showIndex(idx + 1);
+      else if (e.key === 'Escape') window.close();
+    });
+  </script>
+</body>
+</html>`
+
+  imageViewerWin = win
+  win.webContents.once('did-finish-load', () => pushImages(win))
+  void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
+}
+
 app.on('will-quit', () => {
   globalShortcut.unregisterAll()
   overlay?.destroyAll()
+  if (imageViewerWin && !imageViewerWin.isDestroyed()) {
+    imageViewerWin.close()
+  }
   vault?.stopWatcher()
   void mentor?.disconnectAcp()
   logger.info('app', 'CwK_Mentor 退出')

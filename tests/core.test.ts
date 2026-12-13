@@ -19,6 +19,16 @@ import { compactRecordMessages, findInvalidMessageIds } from '../src/main/ai/con
 import { MentorService } from '../src/main/ai/mentorService'
 import { sanitizeSvgMarkup } from '../src/shared/svgSanitize'
 import { resolvePenButtons, shouldToggleFloatBallFromSidebar } from '../src/shared/penButton'
+import {
+  ensureRecordInSubjectTabs,
+  getItemDraftVersion,
+  isItemInDraftVersion,
+  pickSubjectTargetRecordId,
+  reconcileSubjectTabs,
+  removeDraftVersionFromRecord,
+  removeRecordFromSubjectTabs
+} from '../src/shared/draftIsolation'
+import { DEFAULT_SUBJECTS } from '../src/shared/types'
 
 const tempDirs: string[] = []
 function makeTempVault(): VaultStore {
@@ -595,5 +605,111 @@ describe('工程可靠性与安全加固回归测试', () => {
     expect(shouldToggleFloatBallFromSidebar({ pointerType: 'pen', button: 1, buttons: 4 }, customBindings)).toBe(false)
     // 鼠标中键依然生效
     expect(shouldToggleFloatBallFromSidebar({ pointerType: 'mouse', button: 1, buttons: 4 }, customBindings)).toBe(true)
+  })
+
+  it('草稿独立隔离：画布贴图与导师卡片严格按 draftVersion 隔离，老数据默认归属 V1 且删除草稿同步清理重排', () => {
+    const vault = makeTempVault()
+    const base = vault.createRecord('circuits', '独立草稿回归测试')
+    const rec = {
+      ...base,
+      draftVersionCount: 2,
+      activeDraftVersion: 2,
+      draftNames: { 1: '一刷', 2: '二刷' },
+      strokes: [
+        {
+          id: 's_v1',
+          layer: 'draft' as const,
+          draftVersion: 1,
+          color: '#000',
+          baseWidth: 2,
+          opacity: 1,
+          points: [{ x: 1, y: 1, pressure: 0.5, t: 1 }]
+        },
+        {
+          id: 's_v2',
+          layer: 'draft' as const,
+          draftVersion: 2,
+          color: '#000',
+          baseWidth: 2,
+          opacity: 1,
+          points: [{ x: 2, y: 2, pressure: 0.5, t: 2 }]
+        },
+        {
+          id: 's_ann',
+          layer: 'annotation' as const,
+          draftVersion: 1,
+          color: '#dc2626',
+          baseWidth: 2,
+          opacity: 1,
+          points: [{ x: 3, y: 3, pressure: 0.5, t: 3 }]
+        }
+      ],
+      canvasImages: [
+        // 模拟老数据（无 draftVersion），应默认归属 V1
+        { id: 'img_legacy_v1', x: 10, y: 10, width: 200, height: 100, assetName: 'a.png' },
+        { id: 'img_v2', draftVersion: 2, x: 20, y: 20, width: 200, height: 100, assetName: 'b.png' }
+      ],
+      pinnedCards: [
+        // 模拟老数据（无 draftVersion），应默认归属 V1
+        { id: 'card_legacy_v1', x: 30, y: 30, width: 320, title: 'KCL 要点', markdown: '流入=流出', createdAt: 1 },
+        { id: 'card_v2', draftVersion: 2, x: 40, y: 40, width: 320, title: 'V2 笔记', markdown: '网孔法', createdAt: 2 }
+      ]
+    }
+
+    // V1 与 V2 的贴图和卡片互不串台
+    expect(rec.canvasImages.filter((ci) => isItemInDraftVersion(ci, 1)).map((ci) => ci.id)).toEqual(['img_legacy_v1'])
+    expect(rec.canvasImages.filter((ci) => isItemInDraftVersion(ci, 2)).map((ci) => ci.id)).toEqual(['img_v2'])
+    expect(rec.pinnedCards.filter((c) => isItemInDraftVersion(c, 1)).map((c) => c.id)).toEqual(['card_legacy_v1'])
+    expect(rec.pinnedCards.filter((c) => isItemInDraftVersion(c, 2)).map((c) => c.id)).toEqual(['card_v2'])
+
+    // 删除草稿 V1 后，V1 的笔迹/贴图/卡片/标题全部清除，原 V2 顺移为 V1，红笔批注保留
+    const afterDeleteV1 = removeDraftVersionFromRecord(rec, 1)
+    expect(afterDeleteV1.draftVersionCount).toBe(1)
+    expect(afterDeleteV1.activeDraftVersion).toBe(1)
+    expect(afterDeleteV1.draftNames).toEqual({ 1: '二刷' })
+    expect(afterDeleteV1.strokes.map((s) => `${s.id}:${s.draftVersion}`)).toEqual(['s_v2:1', 's_ann:1'])
+    expect(afterDeleteV1.canvasImages.map((ci) => `${ci.id}:${getItemDraftVersion(ci)}`)).toEqual(['img_v2:1'])
+    expect(afterDeleteV1.pinnedCards.map((c) => `${c.id}:${getItemDraftVersion(c)}`)).toEqual(['card_v2:1'])
+  })
+
+  it('科目独享工作区：各科目笔记标签严格隔离，支持历史中文科目名归一化与旧版全局标签自动分拣', () => {
+    const vault = makeTempVault()
+    const subjects = [
+      ...DEFAULT_SUBJECTS,
+      { id: 'subj_english', name: '考研英语', short: '英语', color: '#dc2626', pitfallHints: '' }
+    ]
+    const settings = createDefaultSettings()
+    settings.subjects = subjects
+    vault.saveSettings(settings)
+
+    // 模拟历史记录中 AI 曾写入中文名 '电路分析'，应自动归一化到 'circuits'
+    const c1 = vault.createRecord('电路分析', '电路分析 · 独立方程数')
+    const c2 = vault.createRecord('circuits', '电路分析 · 戴维南')
+    const e1 = vault.createRecord('subj_english', '英语 · 阅读长难句')
+
+    expect(c1.subject).toBe('circuits')
+    expect(vault.listRecords('circuits').map((r) => r.id).sort()).toEqual([c1.id, c2.id].sort())
+    expect(vault.listRecords('subj_english').map((r) => r.id)).toEqual([e1.id])
+
+    const allSummaries = vault.listRecords()
+    // 旧版全局 openRecordIds 混合了电路和英语标签，应自动按科目分拣
+    const migrated = reconcileSubjectTabs(null, allSummaries, subjects, [c1.id, e1.id, c2.id])
+    expect(migrated.openTabsBySubject['circuits']).toEqual([c1.id, c2.id])
+    expect(migrated.openTabsBySubject['subj_english']).toEqual([e1.id])
+
+    // 切到英语科目：应选中英语独享记录，不出现电路记录
+    expect(pickSubjectTargetRecordId(migrated, 'subj_english', allSummaries, subjects)).toBe(e1.id)
+    // 切到尚无记录的高数科目：返回 null 以触发新建该科目空白演算页
+    expect(pickSubjectTargetRecordId(migrated, 'calculus', allSummaries, subjects)).toBeNull()
+
+    // 若用户显式把 c2 移到高数科目，ensureRecordInSubjectTabs 应自动从电路标签移除并放入高数标签
+    const moved = ensureRecordInSubjectTabs(migrated, c2.id, 'calculus')
+    expect(moved.openTabsBySubject['circuits']).toEqual([c1.id])
+    expect(moved.openTabsBySubject['calculus']).toEqual([c2.id])
+
+    // 关闭/删除标签只影响对应科目
+    const removed = removeRecordFromSubjectTabs(moved, c1.id, 'circuits')
+    expect(removed.openTabsBySubject['circuits']).toBeUndefined()
+    expect(removed.openTabsBySubject['subj_english']).toEqual([e1.id])
   })
 })

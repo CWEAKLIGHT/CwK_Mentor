@@ -23,6 +23,16 @@ import {
   type ToolEventBadge
 } from '../../../shared/types'
 import { createDefaultSettings } from '../../../shared/defaults'
+import {
+  ensureRecordInSubjectTabs,
+  isItemInDraftVersion,
+  pickSubjectTargetRecordId,
+  reconcileSubjectTabs,
+  removeDraftVersionFromRecord,
+  removeRecordFromSubjectTabs,
+  resolveSubjectId,
+  type SubjectTabsState
+} from '../../../shared/draftIsolation'
 
 export type ActiveModal =
   | 'none'
@@ -51,6 +61,10 @@ interface AppState {
   ready: boolean
   settings: AppSettings
   records: StudyRecordSummary[]
+  activeSubjectId: SubjectId
+  openTabsBySubject: Record<SubjectId, string[]>
+  lastActiveBySubject: Record<SubjectId, string>
+  openRecordIds: string[]
   activeRecord: StudyRecord | null
   galleryItems: GalleryItem[]
   customStamps: CustomStampDef[]
@@ -74,8 +88,18 @@ interface AppState {
   activeLayer: CanvasLayer
   showAnnotations: boolean
   pendingStamp: PendingStampState | null
-  undoStack: Array<{ strokes: Stroke[]; stamps: CanvasStamp[] }>
-  redoStack: Array<{ strokes: Stroke[]; stamps: CanvasStamp[] }>
+  undoStack: Array<{
+    strokes: Stroke[]
+    stamps: CanvasStamp[]
+    canvasImages: CanvasImageItem[]
+    pinnedCards: PinnedCard[]
+  }>
+  redoStack: Array<{
+    strokes: Stroke[]
+    stamps: CanvasStamp[]
+    canvasImages: CanvasImageItem[]
+    pinnedCards: PinnedCard[]
+  }>
 
   // 流式 AI 导师状态
   streamingRequestId: string | null
@@ -84,6 +108,7 @@ interface AppState {
   streamingTools: ToolEventBadge[]
   pendingDraftImage: { dataUrl: string; label: string } | null
   pendingAttachments: Array<{ dataUrl: string; label: string }>
+  composerDraft: { text: string; mode: MentorActionMode; nonce: number } | null
 
   // 画布截图导出回调（由 InkCanvas 注册）
   captureCanvasSnapshot: ((region?: { x: number; y: number; w: number; h: number }) => Promise<string | null>) | null
@@ -102,10 +127,15 @@ interface AppState {
   deleteCustomStamp(id: string): Promise<void>
 
   updateSettings(next: AppSettings): Promise<void>
+  refreshSettings(): Promise<void>
   refreshRecords(): Promise<void>
+  switchSubject(subjectId: SubjectId): Promise<void>
   openRecord(id: string): Promise<void>
+  closeRecordTab(id: string): Promise<void>
   createNewRecord(subject?: SubjectId, title?: string): Promise<void>
   deleteRecord(id: string): Promise<void>
+  addRecordTag(tag: string): void
+  removeRecordTag(tag: string): void
   mutateActiveRecord(updater: (rec: StudyRecord) => StudyRecord, immediate?: boolean): void
   flushPendingSave(): Promise<void>
 
@@ -126,20 +156,29 @@ interface AppState {
   redo(): void
   createNewDraftVersion(): void
   switchDraftVersion(v: number): void
+  renameDraftVersion(v: number, name: string): void
   deleteDraftVersion(v: number): void
-  refreshGallery(): Promise<void>
+  refreshGallery(subjectId?: SubjectId): Promise<void>
   deleteGalleryItem(id: string): Promise<void>
   addPendingAttachments(items: Array<{ dataUrl: string; label: string }>): void
   removePendingAttachment(index: number): void
   syncOverlaySubject(): void
   addProblemImage(dataUrl: string, caption?: string): Promise<void>
   removeProblemImage(id: string): void
-  addCanvasImage(dataUrl: string, caption?: string): Promise<void>
-  updateCanvasImage(id: string, patch: Partial<Pick<CanvasImageItem, 'x' | 'y' | 'width' | 'height' | 'caption'>>): void
+  addCanvasImage(dataUrl: string, caption?: string, dropWorldPos?: { x: number; y: number }): Promise<void>
+  updateCanvasImage(
+    id: string,
+    patch: Partial<Pick<CanvasImageItem, 'x' | 'y' | 'width' | 'height' | 'caption' | 'locked'>>
+  ): void
   removeCanvasImage(id: string): void
   pinCardToCanvas(title: string, markdown: string): void
   updatePinnedCardPos(id: string, x: number, y: number): void
+  updatePinnedCard(
+    id: string,
+    patch: Partial<Pick<PinnedCard, 'x' | 'y' | 'width' | 'height' | 'title' | 'markdown'>>
+  ): void
   removePinnedCard(id: string): void
+  setCanvasViewport(vp: { x: number; y: number; scale: number; width: number; height: number }): void
   ensureAssetLoaded(assetName: string): Promise<string | null>
   registerCanvasSnapshotFn(
     fn: ((region?: { x: number; y: number; w: number; h: number }) => Promise<string | null>) | null
@@ -150,6 +189,12 @@ interface AppState {
   connectAcp(profileId?: string): Promise<void>
   disconnectAcp(): Promise<void>
   setPendingDraftImage(img: { dataUrl: string; label: string } | null): void
+  prepareMentorPrompt(
+    mode: MentorActionMode,
+    defaultText: string,
+    attachments?: Array<{ dataUrl: string; label: string }>
+  ): void
+  clearComposerDraft(): void
   sendMentor(mode: MentorActionMode, userText: string, extraImages?: Array<{ dataUrl: string; label: string }>): Promise<void>
   stopMentor(): Promise<void>
   compactCurrentConversation(): Promise<void>
@@ -163,6 +208,7 @@ interface AppState {
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let dirtyRecordId: string | null = null
+let latestCanvasViewport = { x: 0, y: 0, scale: 1, width: 960, height: 640 }
 const MAX_ASSET_CACHE = 50
 
 function putAssetCacheLru(cache: Record<string, string>, key: string, value: string): Record<string, string> {
@@ -176,7 +222,38 @@ function putAssetCacheLru(cache: Record<string, string>, key: string, value: str
   return next
 }
 
-function buildCanvasPatch(rec: StudyRecord) {
+const OPEN_TABS_KEY = 'cwk_open_record_tabs'
+const SUBJECT_TABS_KEY = 'cwk_subject_record_tabs_v2'
+
+function loadSavedOpenTabs(): string[] {
+  try {
+    const raw = localStorage.getItem(OPEN_TABS_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+function loadSavedSubjectTabs(): Partial<SubjectTabsState> | null {
+  try {
+    const raw = localStorage.getItem(SUBJECT_TABS_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? (parsed as Partial<SubjectTabsState>) : null
+  } catch {
+    return null
+  }
+}
+
+function persistSubjectTabs(state: SubjectTabsState): void {
+  try {
+    localStorage.setItem(SUBJECT_TABS_KEY, JSON.stringify(state))
+  } catch {}
+}
+
+function buildCanvasPatch(rec: StudyRecord, includeTags = false) {
   return {
     title: rec.title,
     subject: rec.subject,
@@ -188,6 +265,8 @@ function buildCanvasPatch(rec: StudyRecord) {
     canvasImages: rec.canvasImages,
     activeDraftVersion: rec.activeDraftVersion,
     draftVersionCount: rec.draftVersionCount,
+    draftNames: rec.draftNames,
+    ...(includeTags ? { tags: rec.tags } : {}),
     mastery: rec.mastery,
     review: rec.review
   }
@@ -197,6 +276,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   ready: false,
   settings: createDefaultSettings(),
   records: [],
+  activeSubjectId: 'circuits',
+  openTabsBySubject: {},
+  lastActiveBySubject: {},
+  openRecordIds: [],
   activeRecord: null,
   galleryItems: [],
   customStamps: [],
@@ -227,6 +310,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   streamingTools: [],
   pendingDraftImage: null,
   pendingAttachments: [],
+  composerDraft: null,
 
   captureCanvasSnapshot: null,
 
@@ -238,18 +322,39 @@ export const useAppStore = create<AppState>((set, get) => ({
       window.cwk.listCustomStamps(),
       window.cwk.getActivityCalendar()
     ])
+    const subjects = settings.subjects?.length ? settings.subjects : DEFAULT_SUBJECTS
+    const savedTabs = loadSavedSubjectTabs()
+    const legacyTabs = savedTabs ? [] : loadSavedOpenTabs()
+    let tabState = reconcileSubjectTabs(savedTabs, records, subjects, legacyTabs)
+    const targetSubjId = tabState.activeSubjectId
+    const targetSubjInfo = subjects.find((s) => s.id === targetSubjId) || subjects[0]
+
     let activeRecord: StudyRecord | null = null
-    if (records.length > 0) {
-      activeRecord = await window.cwk.getRecord(records[0].id)
-    } else {
-      activeRecord = await window.cwk.createRecord('circuits', '电路分析 · 演算纸')
+    const pickedId = pickSubjectTargetRecordId(tabState, targetSubjId, records, subjects)
+    if (pickedId) {
+      activeRecord = await window.cwk.getRecord(pickedId)
     }
+    if (!activeRecord) {
+      activeRecord = await window.cwk.createRecord(targetSubjId, `${targetSubjInfo?.name || '电路分析'} · 演算纸`)
+    }
+
     const freshList = await window.cwk.listRecords()
+    tabState = reconcileSubjectTabs(tabState, freshList, subjects)
+    if (activeRecord) {
+      tabState = ensureRecordInSubjectTabs(tabState, activeRecord.id, targetSubjId)
+    }
+    const openRecordIds = tabState.openTabsBySubject[targetSubjId] || (activeRecord ? [activeRecord.id] : [])
+    persistSubjectTabs(tabState)
+
     const penColor = settings.canvas.theme === 'ink' ? '#e2e8f0' : '#1e293b'
     set({
       ready: true,
       settings,
       records: freshList,
+      activeSubjectId: tabState.activeSubjectId,
+      openTabsBySubject: tabState.openTabsBySubject,
+      lastActiveBySubject: tabState.lastActiveBySubject,
+      openRecordIds,
       activeRecord,
       acpStatus,
       customStamps,
@@ -261,7 +366,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       for (const ci of activeRecord.canvasImages) void get().ensureAssetLoaded(ci.assetName)
     }
     get().syncOverlaySubject()
-    await get().refreshGallery()
+    await get().refreshGallery(tabState.activeSubjectId)
   },
 
   showToast: (msg) => {
@@ -319,18 +424,132 @@ export const useAppStore = create<AppState>((set, get) => ({
       patch.penColor = saved.canvas.theme === 'ink' ? '#e2e8f0' : '#1e293b'
     }
     set(patch)
+
+    const subjects = saved.subjects?.length ? saved.subjects : DEFAULT_SUBJECTS
+    const curSubj = get().activeSubjectId
+    if (!subjects.some((s) => s.id === curSubj)) {
+      await get().switchSubject(subjects[0].id)
+    } else {
+      get().syncOverlaySubject()
+    }
+  },
+
+  refreshSettings: async () => {
+    const saved = await window.cwk.getSettings()
+    set({ settings: saved })
   },
 
   refreshRecords: async () => {
     const records = await window.cwk.listRecords()
-    set({ records })
+    const subjects = get().settings.subjects?.length ? get().settings.subjects : DEFAULT_SUBJECTS
+    let tabState = reconcileSubjectTabs(
+      {
+        activeSubjectId: get().activeSubjectId,
+        openTabsBySubject: get().openTabsBySubject,
+        lastActiveBySubject: get().lastActiveBySubject
+      },
+      records,
+      subjects
+    )
+    const act = get().activeRecord
+    if (act && records.some((r) => r.id === act.id)) {
+      const actSubj = resolveSubjectId(act.subject, subjects)
+      tabState = ensureRecordInSubjectTabs(tabState, act.id, actSubj)
+    }
+    persistSubjectTabs(tabState)
+    set({
+      records,
+      activeSubjectId: tabState.activeSubjectId,
+      openTabsBySubject: tabState.openTabsBySubject,
+      lastActiveBySubject: tabState.lastActiveBySubject,
+      openRecordIds: tabState.openTabsBySubject[tabState.activeSubjectId] || []
+    })
+  },
+
+  switchSubject: async (subjectId) => {
+    await get().flushPendingSave()
+    const subjects = get().settings.subjects?.length ? get().settings.subjects : DEFAULT_SUBJECTS
+    const targetSubjId = resolveSubjectId(subjectId, subjects)
+    const targetSubjInfo = subjects.find((s) => s.id === targetSubjId) || subjects[0]
+
+    const curRec = get().activeRecord
+    if (
+      get().activeSubjectId === targetSubjId &&
+      curRec &&
+      resolveSubjectId(curRec.subject, subjects) === targetSubjId
+    ) {
+      return
+    }
+
+    let records = await window.cwk.listRecords()
+    let tabState = reconcileSubjectTabs(
+      {
+        activeSubjectId: targetSubjId,
+        openTabsBySubject: get().openTabsBySubject,
+        lastActiveBySubject: get().lastActiveBySubject
+      },
+      records,
+      subjects
+    )
+
+    let nextRecord: StudyRecord | null = null
+    let createdFresh = false
+    const pickedId = pickSubjectTargetRecordId(tabState, targetSubjId, records, subjects)
+    if (pickedId) {
+      nextRecord = await window.cwk.getRecord(pickedId)
+    }
+    if (!nextRecord) {
+      nextRecord = await window.cwk.createRecord(
+        targetSubjId,
+        `${targetSubjInfo?.name || '新科目'} · 演算纸`
+      )
+      records = await window.cwk.listRecords()
+      createdFresh = true
+    }
+
+    tabState = ensureRecordInSubjectTabs(tabState, nextRecord.id, targetSubjId)
+    persistSubjectTabs(tabState)
+    set({
+      records,
+      activeSubjectId: targetSubjId,
+      activeRecord: nextRecord,
+      openTabsBySubject: tabState.openTabsBySubject,
+      lastActiveBySubject: tabState.lastActiveBySubject,
+      openRecordIds: tabState.openTabsBySubject[targetSubjId] || [nextRecord.id],
+      undoStack: [],
+      redoStack: [],
+      pendingDraftImage: null,
+      pendingAttachments: []
+    })
+    for (const p of nextRecord.problemImages) void get().ensureAssetLoaded(p.assetName)
+    for (const ci of nextRecord.canvasImages) void get().ensureAssetLoaded(ci.assetName)
+    get().syncOverlaySubject()
+    await get().refreshGallery(targetSubjId)
+    const label = targetSubjInfo?.short || targetSubjInfo?.name || targetSubjId
+    get().showToast(
+      createdFresh ? `已切换到「${label}」并新建专属空白演算页` : `已切换到「${label}」专属草稿空间`
+    )
   },
 
   openRecord: async (id) => {
+    await get().flushPendingSave()
     const rec = await window.cwk.getRecord(id)
     if (!rec) return
+    const subjects = get().settings.subjects?.length ? get().settings.subjects : DEFAULT_SUBJECTS
+    const recSubj = resolveSubjectId(rec.subject, subjects)
+    const prevState: SubjectTabsState = {
+      activeSubjectId: get().activeSubjectId,
+      openTabsBySubject: get().openTabsBySubject,
+      lastActiveBySubject: get().lastActiveBySubject
+    }
+    const nextState = ensureRecordInSubjectTabs(prevState, rec.id, recSubj)
+    persistSubjectTabs(nextState)
     set({
       activeRecord: rec,
+      activeSubjectId: recSubj,
+      openTabsBySubject: nextState.openTabsBySubject,
+      lastActiveBySubject: nextState.lastActiveBySubject,
+      openRecordIds: nextState.openTabsBySubject[recSubj] || [rec.id],
       undoStack: [],
       redoStack: [],
       pendingDraftImage: null,
@@ -339,17 +558,71 @@ export const useAppStore = create<AppState>((set, get) => ({
     for (const p of rec.problemImages) void get().ensureAssetLoaded(p.assetName)
     for (const ci of rec.canvasImages) void get().ensureAssetLoaded(ci.assetName)
     get().syncOverlaySubject()
-    await get().refreshGallery()
+    await get().refreshGallery(recSubj)
+  },
+
+  closeRecordTab: async (id) => {
+    const activeSubj = get().activeSubjectId
+    const prevTabs = get().openRecordIds
+    if (prevTabs.length <= 1) {
+      get().showToast('当前科目至少保留 1 个打开的笔记标签')
+      return
+    }
+    const idx = prevTabs.indexOf(id)
+    const nextTabs = prevTabs.filter((x) => x !== id)
+    const nextState = removeRecordFromSubjectTabs(
+      {
+        activeSubjectId: activeSubj,
+        openTabsBySubject: get().openTabsBySubject,
+        lastActiveBySubject: get().lastActiveBySubject
+      },
+      id,
+      activeSubj
+    )
+    persistSubjectTabs(nextState)
+    if (get().activeRecord?.id === id) {
+      const targetId = nextTabs[Math.min(Math.max(0, idx), nextTabs.length - 1)]
+      set({
+        openTabsBySubject: nextState.openTabsBySubject,
+        lastActiveBySubject: nextState.lastActiveBySubject,
+        openRecordIds: nextTabs
+      })
+      if (targetId) {
+        await get().openRecord(targetId)
+      }
+    } else {
+      set({
+        openTabsBySubject: nextState.openTabsBySubject,
+        lastActiveBySubject: nextState.lastActiveBySubject,
+        openRecordIds: nextTabs
+      })
+    }
   },
 
   createNewRecord: async (subject, title) => {
-    const fallbackSubj = get().settings.subjects?.[0]?.id || 'circuits'
-    const subj = subject || get().activeRecord?.subject || fallbackSubj
+    await get().flushPendingSave()
+    const subjects = get().settings.subjects?.length ? get().settings.subjects : DEFAULT_SUBJECTS
+    const subj = resolveSubjectId(subject || get().activeSubjectId || get().activeRecord?.subject, subjects)
     const rec = await window.cwk.createRecord(subj, title)
     const records = await window.cwk.listRecords()
+    const baseState = reconcileSubjectTabs(
+      {
+        activeSubjectId: subj,
+        openTabsBySubject: get().openTabsBySubject,
+        lastActiveBySubject: get().lastActiveBySubject
+      },
+      records,
+      subjects
+    )
+    const nextState = ensureRecordInSubjectTabs(baseState, rec.id, subj)
+    persistSubjectTabs(nextState)
     set({
       activeRecord: rec,
+      activeSubjectId: subj,
       records,
+      openTabsBySubject: nextState.openTabsBySubject,
+      lastActiveBySubject: nextState.lastActiveBySubject,
+      openRecordIds: nextState.openTabsBySubject[subj] || [rec.id],
       undoStack: [],
       redoStack: [],
       pendingDraftImage: null,
@@ -357,26 +630,96 @@ export const useAppStore = create<AppState>((set, get) => ({
       showAnnotations: true
     })
     get().syncOverlaySubject()
-    await get().refreshGallery()
-    get().showToast('已新建空白演算页')
+    await get().refreshGallery(subj)
+    get().showToast('已新建当前科目空白演算页')
   },
 
   deleteRecord: async (id) => {
     await window.cwk.deleteRecord(id)
     const records = await window.cwk.listRecords()
+    const subjects = get().settings.subjects?.length ? get().settings.subjects : DEFAULT_SUBJECTS
+    const activeSubj = get().activeSubjectId
     const current = get().activeRecord
+    let nextState = removeRecordFromSubjectTabs(
+      reconcileSubjectTabs(
+        {
+          activeSubjectId: activeSubj,
+          openTabsBySubject: get().openTabsBySubject,
+          lastActiveBySubject: get().lastActiveBySubject
+        },
+        records,
+        subjects
+      ),
+      id
+    )
     if (current?.id === id) {
-      if (records.length > 0) {
-        const next = await window.cwk.getRecord(records[0].id)
-        set({ records, activeRecord: next, undoStack: [], redoStack: [] })
+      const targetId = pickSubjectTargetRecordId(nextState, activeSubj, records, subjects)
+      const next = targetId ? await window.cwk.getRecord(targetId) : null
+      if (next) {
+        nextState = ensureRecordInSubjectTabs(nextState, next.id, activeSubj)
+        persistSubjectTabs(nextState)
+        set({
+          records,
+          activeSubjectId: activeSubj,
+          openTabsBySubject: nextState.openTabsBySubject,
+          lastActiveBySubject: nextState.lastActiveBySubject,
+          openRecordIds: nextState.openTabsBySubject[activeSubj] || [next.id],
+          activeRecord: next,
+          undoStack: [],
+          redoStack: []
+        })
       } else {
-        const fresh = await window.cwk.createRecord('circuits', '新演算页')
+        const subjInfo = subjects.find((s) => s.id === activeSubj) || subjects[0]
+        const fresh = await window.cwk.createRecord(activeSubj, `${subjInfo?.name || '新科目'} · 演算纸`)
         const updatedList = await window.cwk.listRecords()
-        set({ records: updatedList, activeRecord: fresh, undoStack: [], redoStack: [] })
+        nextState = ensureRecordInSubjectTabs(nextState, fresh.id, activeSubj)
+        persistSubjectTabs(nextState)
+        set({
+          records: updatedList,
+          activeSubjectId: activeSubj,
+          openTabsBySubject: nextState.openTabsBySubject,
+          lastActiveBySubject: nextState.lastActiveBySubject,
+          openRecordIds: nextState.openTabsBySubject[activeSubj] || [fresh.id],
+          activeRecord: fresh,
+          undoStack: [],
+          redoStack: []
+        })
       }
     } else {
-      set({ records })
+      persistSubjectTabs(nextState)
+      set({
+        records,
+        openTabsBySubject: nextState.openTabsBySubject,
+        lastActiveBySubject: nextState.lastActiveBySubject,
+        openRecordIds: nextState.openTabsBySubject[activeSubj] || []
+      })
     }
+  },
+
+  addRecordTag: (rawTag) => {
+    const clean = rawTag.trim().replace(/^#+/, '').slice(0, 20)
+    const cur = get().activeRecord
+    if (!clean || !cur) return
+    if (cur.tags.includes(clean)) return
+    const nextTags = [...cur.tags, clean]
+    const next = { ...cur, tags: nextTags, updatedAt: Date.now() }
+    set((s) => ({
+      activeRecord: next,
+      records: s.records.map((r) => (r.id === next.id ? { ...r, tags: nextTags } : r))
+    }))
+    void window.cwk.saveCanvasState(next.id, buildCanvasPatch(next, true))
+  },
+
+  removeRecordTag: (tag) => {
+    const cur = get().activeRecord
+    if (!cur) return
+    const nextTags = cur.tags.filter((t) => t !== tag)
+    const next = { ...cur, tags: nextTags, updatedAt: Date.now() }
+    set((s) => ({
+      activeRecord: next,
+      records: s.records.map((r) => (r.id === next.id ? { ...r, tags: nextTags } : r))
+    }))
+    void window.cwk.saveCanvasState(next.id, buildCanvasPatch(next, true))
   },
 
   mutateActiveRecord: (updater, immediate = false) => {
@@ -510,7 +853,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!rec) return
     const snap = {
       strokes: rec.strokes,
-      stamps: rec.stamps
+      stamps: rec.stamps,
+      canvasImages: rec.canvasImages,
+      pinnedCards: rec.pinnedCards
     }
     set((s) => ({
       undoStack: [...s.undoStack.slice(-39), snap],
@@ -522,24 +867,46 @@ export const useAppStore = create<AppState>((set, get) => ({
     const { undoStack, activeRecord } = get()
     if (!activeRecord || undoStack.length === 0) return
     const prev = undoStack[undoStack.length - 1]
-    const currentSnap = { strokes: activeRecord.strokes, stamps: activeRecord.stamps }
+    const currentSnap = {
+      strokes: activeRecord.strokes,
+      stamps: activeRecord.stamps,
+      canvasImages: activeRecord.canvasImages,
+      pinnedCards: activeRecord.pinnedCards
+    }
     set((s) => ({
       undoStack: s.undoStack.slice(0, -1),
       redoStack: [...s.redoStack, currentSnap]
     }))
-    get().mutateActiveRecord((r) => ({ ...r, strokes: prev.strokes, stamps: prev.stamps }))
+    get().mutateActiveRecord((r) => ({
+      ...r,
+      strokes: prev.strokes,
+      stamps: prev.stamps,
+      canvasImages: prev.canvasImages,
+      pinnedCards: prev.pinnedCards
+    }))
   },
 
   redo: () => {
     const { redoStack, activeRecord } = get()
     if (!activeRecord || redoStack.length === 0) return
     const next = redoStack[redoStack.length - 1]
-    const currentSnap = { strokes: activeRecord.strokes, stamps: activeRecord.stamps }
+    const currentSnap = {
+      strokes: activeRecord.strokes,
+      stamps: activeRecord.stamps,
+      canvasImages: activeRecord.canvasImages,
+      pinnedCards: activeRecord.pinnedCards
+    }
     set((s) => ({
       redoStack: s.redoStack.slice(0, -1),
       undoStack: [...s.undoStack, currentSnap]
     }))
-    get().mutateActiveRecord((r) => ({ ...r, strokes: next.strokes, stamps: next.stamps }))
+    get().mutateActiveRecord((r) => ({
+      ...r,
+      strokes: next.strokes,
+      stamps: next.stamps,
+      canvasImages: next.canvasImages,
+      pinnedCards: next.pinnedCards
+    }))
   },
 
   createNewDraftVersion: () => {
@@ -562,6 +929,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().mutateActiveRecord((r) => ({ ...r, activeDraftVersion: v }), true)
   },
 
+  renameDraftVersion: (v, rawName) => {
+    const clean = rawName.trim().slice(0, 24)
+    get().mutateActiveRecord((r) => {
+      const nextNames: Record<number, string> = { ...(r.draftNames || {}) }
+      if (clean) {
+        nextNames[v] = clean
+      } else {
+        delete nextNames[v]
+      }
+      return { ...r, draftNames: nextNames }
+    }, true)
+  },
+
   deleteDraftVersion: (v) => {
     const rec = get().activeRecord
     if (!rec) return
@@ -570,55 +950,28 @@ export const useAppStore = create<AppState>((set, get) => ({
       return
     }
     get().pushUndoSnapshot()
-    const nextCount = rec.draftVersionCount - 1
-    const nextActive =
-      rec.activeDraftVersion === v
-        ? Math.max(1, v - 1)
-        : rec.activeDraftVersion > v
-          ? rec.activeDraftVersion - 1
-          : rec.activeDraftVersion
-
-    get().mutateActiveRecord(
-      (r) => ({
-        ...r,
-        draftVersionCount: nextCount,
-        activeDraftVersion: Math.min(nextCount, Math.max(1, nextActive)),
-        strokes: r.strokes
-          .filter((s) => !(s.layer === 'draft' && s.draftVersion === v))
-          .map((s) =>
-            s.layer === 'draft' && s.draftVersion > v
-              ? { ...s, draftVersion: s.draftVersion - 1 }
-              : s
-          ),
-        stamps: r.stamps
-          .filter((st) => !(st.layer === 'draft' && st.draftVersion === v))
-          .map((st) =>
-            st.layer === 'draft' && st.draftVersion > v
-              ? { ...st, draftVersion: st.draftVersion - 1 }
-              : st
-          )
-      }),
-      true
-    )
+    get().mutateActiveRecord((r) => removeDraftVersionFromRecord(r, v), true)
     get().showToast(`已删除草稿 V${v}`)
   },
 
   syncOverlaySubject: () => {
     const rec = get().activeRecord
     const subjects = get().settings.subjects?.length ? get().settings.subjects : DEFAULT_SUBJECTS
-    const subj = subjects.find((s) => s.id === rec?.subject) || subjects[0]
+    const subjId = resolveSubjectId(get().activeSubjectId || rec?.subject, subjects)
+    const subj = subjects.find((s) => s.id === subjId) || subjects[0]
     if (subj) {
       void window.cwk.setOverlaySubject(subj.id, subj.name)
     }
   },
 
-  refreshGallery: async () => {
-    const rec = get().activeRecord
-    if (!rec) {
+  refreshGallery: async (subjectId) => {
+    const subjects = get().settings.subjects?.length ? get().settings.subjects : DEFAULT_SUBJECTS
+    const targetSubj = resolveSubjectId(subjectId || get().activeSubjectId || get().activeRecord?.subject, subjects)
+    if (!targetSubj) {
       set({ galleryItems: [] })
       return
     }
-    const items = await window.cwk.listGallery(rec.subject)
+    const items = await window.cwk.listGallery(targetSubj)
     set({ galleryItems: items })
   },
 
@@ -673,7 +1026,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     )
   },
 
-  addCanvasImage: async (dataUrl, caption) => {
+  addCanvasImage: async (dataUrl, caption, dropWorldPos) => {
     const assetName = await window.cwk.saveAsset(dataUrl, 'plot')
     set((s) => ({ assetCache: putAssetCacheLru(s.assetCache, assetName, dataUrl) }))
 
@@ -700,25 +1053,58 @@ export const useAppStore = create<AppState>((set, get) => ({
       img.src = dataUrl
     })
 
+    const vp = latestCanvasViewport
+    const sc = Math.max(0.25, vp.scale || 1)
+    const centerWorldX = dropWorldPos ? dropWorldPos.x : (vp.width / 2 - vp.x) / sc
+    const centerWorldY = dropWorldPos ? dropWorldPos.y : (vp.height / 2 - vp.y) / sc
+
     get().mutateActiveRecord(
-      (r) => ({
-        ...r,
-        canvasImages: [
-          ...r.canvasImages,
-          {
-            id: `cimg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-            x: 72 + (r.canvasImages.length % 5) * 28,
-            y: 92 + (r.canvasImages.length % 5) * 28,
-            width,
-            height,
-            assetName,
-            caption
+      (r) => {
+        const activeVer = r.activeDraftVersion
+        let targetX = Math.round(centerWorldX - width / 2)
+        let targetY = Math.round(centerWorldY - height / 2)
+        // 若居中放置且当前草稿版本该中心点附近已有贴图，则轻微错开，避免多张图完全重合
+        if (!dropWorldPos) {
+          let shiftCount = 0
+          while (
+            shiftCount < 6 &&
+            r.canvasImages.some(
+              (ci) =>
+                isItemInDraftVersion(ci, activeVer) &&
+                Math.abs(ci.x - targetX) < 14 &&
+                Math.abs(ci.y - targetY) < 14
+            )
+          ) {
+            targetX += 24
+            targetY += 24
+            shiftCount += 1
           }
-        ]
-      }),
+        }
+        return {
+          ...r,
+          canvasImages: [
+            ...r.canvasImages,
+            {
+              id: `cimg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+              draftVersion: activeVer,
+              x: targetX,
+              y: targetY,
+              width,
+              height,
+              assetName,
+              caption,
+              locked: false
+            }
+          ]
+        }
+      },
       true
     )
-    get().showToast('图片已放置到画布（顶部手柄可拖动 / 缩放 / 删除）')
+    get().showToast(
+      dropWorldPos
+        ? '图片已拖拽放置到指定位置（可在顶部手柄锁定或调整）'
+        : '图片已放置到当前画面中心（按住按钮可拖拽到任意位置）'
+    )
   },
 
   updateCanvasImage: (id, patch) => {
@@ -744,17 +1130,29 @@ export const useAppStore = create<AppState>((set, get) => ({
   pinCardToCanvas: (title, markdown) => {
     const rec = get().activeRecord
     if (!rec) return
+    const hasTable = /\|.+\|\s*\n\s*\|[-:\s|]+\|/.test(markdown)
+    const defaultWidth = hasTable ? 480 : 380
+    const vp = latestCanvasViewport
+    const sc = Math.max(0.25, vp.scale || 1)
+    const activeVer = rec.activeDraftVersion
+    const currentVerCardsCount = rec.pinnedCards.filter((c) => isItemInDraftVersion(c, activeVer)).length
+    const offset = (currentVerCardsCount % 5) * 28
+    // 落在当前画布可视区域内（世界坐标），避免滚远后卡片飞出视野
+    const worldLeft = Math.round((80 - vp.x) / sc) + offset
+    const worldTop = Math.round((88 - vp.y) / sc) + offset
     const card: PinnedCard = {
-      id: `pin_${Date.now().toString(36)}`,
-      x: 40 + (rec.pinnedCards.length % 4) * 26,
-      y: 84 + (rec.pinnedCards.length % 4) * 26,
-      width: 280,
+      id: `pin_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      draftVersion: activeVer,
+      x: worldLeft,
+      y: worldTop,
+      width: defaultWidth,
       title,
       markdown,
       createdAt: Date.now()
     }
+    get().pushUndoSnapshot()
     get().mutateActiveRecord((r) => ({ ...r, pinnedCards: [...r.pinnedCards, card] }), true)
-    get().showToast('已将公式卡片钉在画布上')
+    get().showToast('已将导师要点钉在当前草稿视口（可拖动、缩放或点 × 删除）')
   },
 
   updatePinnedCardPos: (id, x, y) => {
@@ -764,11 +1162,23 @@ export const useAppStore = create<AppState>((set, get) => ({
     }))
   },
 
+  updatePinnedCard: (id, patch) => {
+    get().mutateActiveRecord((r) => ({
+      ...r,
+      pinnedCards: r.pinnedCards.map((c) => (c.id === id ? { ...c, ...patch } : c))
+    }))
+  },
+
   removePinnedCard: (id) => {
+    get().pushUndoSnapshot()
     get().mutateActiveRecord(
       (r) => ({ ...r, pinnedCards: r.pinnedCards.filter((c) => c.id !== id) }),
       true
     )
+  },
+
+  setCanvasViewport: (vp) => {
+    latestCanvasViewport = vp
   },
 
   ensureAssetLoaded: async (assetName) => {
@@ -806,6 +1216,28 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setPendingDraftImage: (img) => set({ pendingDraftImage: img }),
 
+  prepareMentorPrompt: (mode, defaultText, attachments) => {
+    set((s) => {
+      let nextAtts = s.pendingAttachments
+      if (attachments && attachments.length > 0) {
+        const existingUrls = new Set(nextAtts.map((a) => a.dataUrl))
+        const toAdd = attachments.filter((a) => a.dataUrl && !existingUrls.has(a.dataUrl))
+        if (toAdd.length > 0) nextAtts = [...nextAtts, ...toAdd]
+      }
+      return {
+        mentorOpen: true,
+        pendingAttachments: nextAtts,
+        composerDraft: {
+          text: defaultText,
+          mode,
+          nonce: Date.now() + Math.floor(Math.random() * 1000)
+        }
+      }
+    })
+  },
+
+  clearComposerDraft: () => set({ composerDraft: null }),
+
   sendMentor: async (mode, userText, extraImages) => {
     const rec = get().activeRecord
     if (!rec) return
@@ -819,12 +1251,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     await window.cwk.saveCanvasState(rec.id, buildCanvasPatch(rec))
 
     const imagesToSend: Array<{ dataUrl: string; label: string }> = []
+    const seenDataUrls = new Set<string>()
+    const pushUniqueImg = (item: { dataUrl: string; label: string }) => {
+      if (!item.dataUrl || seenDataUrls.has(item.dataUrl)) return
+      seenDataUrls.add(item.dataUrl)
+      imagesToSend.push(item)
+    }
 
     // 1. 自动附带当前题干多图
     for (const pimg of rec.problemImages) {
       const dataUrl = await get().ensureAssetLoaded(pimg.assetName)
       if (dataUrl) {
-        imagesToSend.push({ dataUrl, label: pimg.caption || '题干图' })
+        pushUniqueImg({ dataUrl, label: pimg.caption || '题干图' })
       }
     }
 
@@ -832,20 +1270,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     const pendingImg = get().pendingDraftImage
     const pendingAtts = get().pendingAttachments
     if (pendingAtts.length > 0) {
-      imagesToSend.push(...pendingAtts)
+      for (const att of pendingAtts) pushUniqueImg(att)
       set({ pendingAttachments: [] })
     }
     if (extraImages && extraImages.length > 0) {
-      imagesToSend.push(...extraImages)
+      for (const img of extraImages) pushUniqueImg(img)
     } else if (pendingImg) {
-      imagesToSend.push(pendingImg)
+      pushUniqueImg(pendingImg)
       set({ pendingDraftImage: null })
     } else if (pendingAtts.length === 0 && (mode === 'check_careless' || mode === 'hint')) {
       const snapFn = get().captureCanvasSnapshot
       if (snapFn) {
         const snap = await snapFn()
         if (snap) {
-          imagesToSend.push({ dataUrl: snap, label: '学生手写草稿' })
+          pushUniqueImg({ dataUrl: snap, label: '学生手写草稿' })
         }
       }
     }
