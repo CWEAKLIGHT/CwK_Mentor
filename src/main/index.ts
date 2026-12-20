@@ -1,9 +1,22 @@
-import { app, BrowserWindow, clipboard, globalShortcut, ipcMain, nativeImage, safeStorage, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, nativeImage, safeStorage, shell } from 'electron'
+import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
-import type { AppSettings, MasteryLevel, SendMentorPayload, StampCategory, StudyRecord, SubjectId } from '../shared/types'
+import type {
+  AppSettings,
+  MarkdownFileData,
+  MarkdownFolderData,
+  MarkdownFolderEntry,
+  MasteryLevel,
+  ReaderAiAskPayload,
+  ReaderAnnotationsData,
+  SendMentorPayload,
+  StampCategory,
+  StudyRecord,
+  SubjectId
+} from '../shared/types'
 import { resolvePenButtons } from '../shared/penButton'
-import { VaultStore, type CanvasStatePatch, type SecretCodec } from './vault/vaultStore'
+import { atomicWriteFileSync, VaultStore, type CanvasStatePatch, type SecretCodec } from './vault/vaultStore'
 import { MentorService } from './ai/mentorService'
 import { generateCustomStampWithApi, type StampGenMessage } from './ai/stampGenerator'
 import { captureScreenRegion } from './capture'
@@ -281,6 +294,207 @@ function registerIpcHandlers(): void {
   ipcMain.handle('cwk:get-vault-path', () => vault.rootDir)
   ipcMain.handle('cwk:open-vault-folder', async () => {
     await shell.openPath(vault.rootDir)
+    return true
+  })
+
+  // ---- 本地 Markdown 文档阅读器 ----
+  const isMarkdownFile = (filePath: string): boolean => {
+    const ext = path.extname(filePath).toLowerCase()
+    return ext === '.md' || ext === '.markdown' || ext === '.mdx' || ext === '.txt'
+  }
+
+  const readMarkdownFileSafe = (filePath: string): MarkdownFileData | null => {
+    try {
+      const resolved = path.resolve(filePath)
+      if (!fs.existsSync(resolved)) return null
+      const stat = fs.statSync(resolved)
+      if (!stat.isFile()) return null
+      // 防止误选超大非文本文件把渲染进程撑卡（上限 10 MB）
+      if (stat.size > 10 * 1024 * 1024) {
+        throw new Error('文档体积超过 10MB，暂不支持直接预览')
+      }
+      const content = fs.readFileSync(resolved, 'utf8')
+      return {
+        path: resolved,
+        name: path.basename(resolved),
+        dir: path.dirname(resolved),
+        content,
+        mtimeMs: stat.mtimeMs
+      }
+    } catch (err) {
+      logger.warn('markdown-reader', `读取 Markdown 文件失败: ${filePath}`, err)
+      return null
+    }
+  }
+
+  const scanMarkdownFolder = (dirPath: string): MarkdownFolderData | null => {
+    try {
+      const resolvedDir = path.resolve(dirPath)
+      if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) return null
+      const files: MarkdownFolderEntry[] = []
+      const SKIP_DIRS = new Set(['node_modules', '.git', '.obsidian', 'dist', 'out', 'build', '.venv'])
+
+      const walk = (curDir: string, depth: number): void => {
+        if (depth > 3 || files.length >= 250) return
+        let entries: fs.Dirent[]
+        try {
+          entries = fs.readdirSync(curDir, { withFileTypes: true })
+        } catch {
+          return
+        }
+        for (const ent of entries) {
+          if (files.length >= 250) break
+          if (ent.name.startsWith('.') && ent.isDirectory()) continue
+          const full = path.join(curDir, ent.name)
+          if (ent.isDirectory()) {
+            if (!SKIP_DIRS.has(ent.name)) {
+              walk(full, depth + 1)
+            }
+          } else if (ent.isFile() && isMarkdownFile(ent.name)) {
+            try {
+              const st = fs.statSync(full)
+              files.push({
+                path: full,
+                name: ent.name,
+                relativePath: path.relative(resolvedDir, full).replace(/\\/g, '/'),
+                mtimeMs: st.mtimeMs
+              })
+            } catch {
+              // ignore unreadable file
+            }
+          }
+        }
+      }
+
+      walk(resolvedDir, 0)
+      files.sort((a, b) => b.mtimeMs - a.mtimeMs)
+      return {
+        dir: resolvedDir,
+        name: path.basename(resolvedDir) || resolvedDir,
+        files
+      }
+    } catch (err) {
+      logger.warn('markdown-reader', `扫描文件夹失败: ${dirPath}`, err)
+      return null
+    }
+  }
+
+  ipcMain.handle('cwk:pick-markdown-file', async () => {
+    const res = await dialog.showOpenDialog(mainWindow || undefined!, {
+      title: '打开 Markdown 文档',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Markdown 文档', extensions: ['md', 'markdown', 'mdx', 'txt'] },
+        { name: '所有文件', extensions: ['*'] }
+      ]
+    })
+    if (res.canceled || !res.filePaths[0]) return null
+    return readMarkdownFileSafe(res.filePaths[0])
+  })
+
+  ipcMain.handle('cwk:pick-markdown-folder', async () => {
+    const res = await dialog.showOpenDialog(mainWindow || undefined!, {
+      title: '选择笔记文件夹（像 Obsidian 一样浏览 .md 文档）',
+      properties: ['openDirectory']
+    })
+    if (res.canceled || !res.filePaths[0]) return null
+    return scanMarkdownFolder(res.filePaths[0])
+  })
+
+  ipcMain.handle('cwk:read-markdown-file', (_e, filePath: string) => {
+    if (!filePath || typeof filePath !== 'string') return null
+    return readMarkdownFileSafe(filePath)
+  })
+
+  ipcMain.handle('cwk:list-markdown-folder', (_e, dirPath: string) => {
+    if (!dirPath || typeof dirPath !== 'string') return null
+    return scanMarkdownFolder(dirPath)
+  })
+
+  ipcMain.handle('cwk:show-file-in-folder', (_e, filePath: string) => {
+    if (!filePath || typeof filePath !== 'string') return false
+    shell.showItemInFolder(filePath)
+    return true
+  })
+
+  // ---- 阅读器荧光笔/批注/手绘标注持久化（存在 Vault/reader_annotations 下） ----
+  const getAnnotationFilePath = (docPath: string): string => {
+    const key = crypto
+      .createHash('sha1')
+      .update(path.resolve(docPath).toLowerCase())
+      .digest('hex')
+    return path.join(vault.rootDir, 'reader_annotations', `${key}.json`)
+  }
+
+  ipcMain.handle('cwk:load-reader-annotations', (_e, docPath: string): ReaderAnnotationsData | null => {
+    if (!docPath || typeof docPath !== 'string') return null
+    const full = getAnnotationFilePath(docPath)
+    if (!fs.existsSync(full)) {
+      return { filePath: docPath, highlights: [], strokes: [], updatedAt: 0 }
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(full, 'utf8')) as ReaderAnnotationsData
+      return {
+        filePath: docPath,
+        highlights: Array.isArray(parsed.highlights) ? parsed.highlights : [],
+        strokes: Array.isArray(parsed.strokes) ? parsed.strokes : [],
+        updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now()
+      }
+    } catch (err) {
+      logger.warn('markdown-reader', `读取文档标注失败: ${docPath}`, err)
+      return { filePath: docPath, highlights: [], strokes: [], updatedAt: 0 }
+    }
+  })
+
+  ipcMain.handle('cwk:save-reader-annotations', (_e, data: ReaderAnnotationsData): boolean => {
+    if (!data?.filePath || typeof data.filePath !== 'string') return false
+    try {
+      const full = getAnnotationFilePath(data.filePath)
+      const payload: ReaderAnnotationsData = {
+        filePath: data.filePath,
+        highlights: Array.isArray(data.highlights) ? data.highlights : [],
+        strokes: Array.isArray(data.strokes) ? data.strokes : [],
+        updatedAt: Date.now()
+      }
+      atomicWriteFileSync(full, JSON.stringify(payload, null, 2))
+      return true
+    } catch (err) {
+      logger.warn('markdown-reader', `保存文档标注失败: ${data.filePath}`, err)
+      return false
+    }
+  })
+
+  // ---- 阅读器悬浮窗独立 AI 问答流 & 窗口局部截图（用于框选手写+原文问导师） ----
+  ipcMain.handle(
+    'cwk:capture-window-rect',
+    async (_e, rect: { x: number; y: number; width: number; height: number }) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return null
+      const x = Math.max(0, Math.round(rect.x))
+      const y = Math.max(0, Math.round(rect.y))
+      const width = Math.max(10, Math.round(rect.width))
+      const height = Math.max(10, Math.round(rect.height))
+      try {
+        const img = await mainWindow.webContents.capturePage({ x, y, width, height })
+        if (img.isEmpty()) return null
+        return img.toDataURL()
+      } catch (err) {
+        logger.warn('markdown-reader', '截取阅读器局部画面失败', err)
+        return null
+      }
+    }
+  )
+
+  ipcMain.handle('cwk:reader-ai-ask', async (event, payload: ReaderAiAskPayload) => {
+    void mentor.askReaderAi(payload, (streamEvent) => {
+      if (!event.sender.isDestroyed()) {
+        event.sender.send('cwk:reader-ai-stream', streamEvent)
+      }
+    })
+    return { accepted: true }
+  })
+
+  ipcMain.handle('cwk:reader-ai-stop', (_e, requestId: string) => {
+    mentor.stopRequest(requestId)
     return true
   })
 

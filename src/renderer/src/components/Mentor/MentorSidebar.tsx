@@ -23,12 +23,14 @@ import {
   RefreshCw,
   Search,
   Check,
-  X
+  X,
+  MessageSquarePlus
 } from 'lucide-react'
 import type { MentorActionMode, ToolEventBadge } from '../../../../shared/types'
 import { resolvePenButtons, shouldToggleFloatBallFromSidebar } from '../../../../shared/penButton'
 import { useAppStore } from '../../store/useAppStore'
 import { MarkdownMath } from '../Canvas/MarkdownMath'
+import { ChatJumpDots } from './ChatJumpDots'
 
 export const MentorSidebar: React.FC = () => {
   const activeRecord = useAppStore((s) => s.activeRecord)
@@ -62,6 +64,7 @@ export const MentorSidebar: React.FC = () => {
   const prepareMentorPrompt = useAppStore((s) => s.prepareMentorPrompt)
   const clearComposerDraft = useAppStore((s) => s.clearComposerDraft)
   const openRecord = useAppStore((s) => s.openRecord)
+  const createNewRecord = useAppStore((s) => s.createNewRecord)
   const updateSettings = useAppStore((s) => s.updateSettings)
   const showToast = useAppStore((s) => s.showToast)
 
@@ -513,11 +516,23 @@ export const MentorSidebar: React.FC = () => {
           )
         })()}
 
-        {/* 对话管理快捷图标：压缩 / 清理无效 / 批量勾选删 / 清空 */}
-        {activeRecord.messages.length > 0 && (
-          <div className="flex items-center gap-0.5 shrink-0">
-            <button
-              disabled={isStreaming || compacting || activeRecord.messages.length < 4}
+        {/* 对话管理快捷图标：开新对话 / 压缩 / 清理无效 / 批量勾选删 / 清空 */}
+        <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            disabled={isStreaming}
+            onClick={() => {
+              void createNewRecord(activeRecord.subject)
+              showToast('已开新对话页（原笔记与对话保留在顶部标签栏）')
+            }}
+            className="p-1.5 rounded-lg hover:bg-sky-500/15 text-sky-600 dark:text-sky-300 opacity-85 hover:opacity-100 disabled:opacity-25 transition"
+            title="开启全新对话页（当前笔记与对话完整保留）"
+          >
+            <MessageSquarePlus className="w-3.5 h-3.5" />
+          </button>
+          {activeRecord.messages.length > 0 && (
+            <>
+              <button
+                disabled={isStreaming || compacting || activeRecord.messages.length < 4}
               onClick={() => void handleCompact()}
               className="p-1.5 rounded-lg hover:bg-slate-500/10 opacity-70 hover:opacity-100 disabled:opacity-25 transition"
               title="压缩对话：把较早的多轮聊天浓缩成高密度要点，节省 Token"
@@ -569,8 +584,9 @@ export const MentorSidebar: React.FC = () => {
                 <Trash2 className="w-3.5 h-3.5" />
               </button>
             )}
-          </div>
-        )}
+            </>
+          )}
+        </div>
       </div>
 
       {/* 批量勾选删除浮动条 */}
@@ -642,8 +658,14 @@ export const MentorSidebar: React.FC = () => {
         </button>
       </div>
 
-      {/* 对话历史流 */}
-      <div ref={listRef} className="flex-1 overflow-y-auto px-4 py-3.5 space-y-3.5 select-text">
+      {/* 对话历史流 + 右侧极简圆点快捷导航 */}
+      <div className="flex-1 min-h-0 relative flex">
+        <div
+          ref={listRef}
+          className={`flex-1 overflow-y-auto px-4 ${
+            activeRecord.messages.filter((m) => m.role === 'user').length >= 2 ? 'pr-7' : ''
+          } py-3.5 space-y-3.5 select-text`}
+        >
         {activeRecord.messages.length === 0 && !isStreaming && (
           <div className="h-full flex flex-col items-center justify-center text-center px-6 opacity-60">
             <Sparkles className="w-8 h-8 mb-3 opacity-65" />
@@ -694,8 +716,9 @@ export const MentorSidebar: React.FC = () => {
           return (
             <div
               key={msg.id}
+              data-chat-jump-id={isUser ? msg.id : undefined}
               onClick={() => batchMode && toggleSelectMsg(msg.id)}
-              className={`group flex items-start gap-2 ${isUser ? 'flex-row-reverse' : 'flex-row'} ${
+              className={`group flex items-start gap-2 rounded-2xl transition-shadow ${isUser ? 'flex-row-reverse' : 'flex-row'} ${
                 batchMode ? 'cursor-pointer' : ''
               }`}
             >
@@ -863,6 +886,16 @@ export const MentorSidebar: React.FC = () => {
             </div>
           </div>
         )}
+        </div>
+        <ChatJumpDots
+          items={activeRecord.messages
+            .filter((m) => m.role === 'user')
+            .map((m) => ({
+              id: m.id,
+              preview: m.content.replace(/\s+/g, ' ').slice(0, 60)
+            }))}
+          scrollContainerRef={listRef}
+        />
       </div>
 
       {/* 宽敞舒适的右下角输入区（顶部边线可上下拖动拉高） */}

@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useEffect, useState } from 'react'
 import {
   Pin,
   BookMarked,
+  BookOpen,
   PanelRightClose,
   PanelRightOpen,
   SlidersHorizontal,
@@ -10,7 +11,9 @@ import {
   CalendarDays,
   Plus,
   X,
-  Tag
+  Tag,
+  ArrowRightLeft,
+  Sliders
 } from 'lucide-react'
 import { DEFAULT_SUBJECTS, type SubjectId } from '../../shared/types'
 import { useAppStore } from './store/useAppStore'
@@ -43,6 +46,9 @@ const StampWorkshopModal = lazy(() =>
 const SettingsModal = lazy(() =>
   import('./components/Tools/SettingsModal').then((m) => ({ default: m.SettingsModal }))
 )
+const MarkdownReaderPane = lazy(() =>
+  import('./components/Reader/MarkdownReaderPane').then((m) => ({ default: m.MarkdownReaderPane }))
+)
 
 export const App: React.FC = () => {
   const ready = useAppStore((s) => s.ready)
@@ -54,11 +60,17 @@ export const App: React.FC = () => {
   const activeModal = useAppStore((s) => s.activeModal)
   const heatmapOpen = useAppStore((s) => s.heatmapOpen)
   const mentorOpen = useAppStore((s) => s.mentorOpen)
+  const docReaderOpen = useAppStore((s) => s.docReaderOpen)
+  const docReaderMinimized = useAppStore((s) => s.docReaderMinimized)
   const alwaysOnTop = useAppStore((s) => s.alwaysOnTop)
   const toast = useAppStore((s) => s.toast)
 
   const init = useAppStore((s) => s.init)
   const setMentorOpen = useAppStore((s) => s.setMentorOpen)
+  const setDocReaderOpen = useAppStore((s) => s.setDocReaderOpen)
+  const setDocReaderMinimized = useAppStore((s) => s.setDocReaderMinimized)
+  const openMarkdownFileDialog = useAppStore((s) => s.openMarkdownFileDialog)
+  const openDroppedMarkdownFile = useAppStore((s) => s.openDroppedMarkdownFile)
   const setHeatmapOpen = useAppStore((s) => s.setHeatmapOpen)
   const toggleAlwaysOnTop = useAppStore((s) => s.toggleAlwaysOnTop)
   const setActiveModal = useAppStore((s) => s.setActiveModal)
@@ -70,6 +82,7 @@ export const App: React.FC = () => {
   const openRecord = useAppStore((s) => s.openRecord)
   const closeRecordTab = useAppStore((s) => s.closeRecordTab)
   const createNewRecord = useAppStore((s) => s.createNewRecord)
+  const moveRecordToSubject = useAppStore((s) => s.moveRecordToSubject)
   const addRecordTag = useAppStore((s) => s.addRecordTag)
   const removeRecordTag = useAppStore((s) => s.removeRecordTag)
   const refreshRecords = useAppStore((s) => s.refreshRecords)
@@ -80,6 +93,29 @@ export const App: React.FC = () => {
 
   const [addingTag, setAddingTag] = useState(false)
   const [newTagText, setNewTagText] = useState('')
+  const [tabContextMenu, setTabContextMenu] = useState<{
+    recordId: string
+    title: string
+    subjectId: SubjectId
+    x: number
+    y: number
+  } | null>(null)
+
+  useEffect(() => {
+    if (!tabContextMenu) return
+    const close = () => setTabContextMenu(null)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTabContextMenu(null)
+    }
+    window.addEventListener('pointerdown', close)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('resize', close)
+    return () => {
+      window.removeEventListener('pointerdown', close)
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('resize', close)
+    }
+  }, [tabContextMenu])
 
   useEffect(() => {
     void init()
@@ -143,13 +179,16 @@ export const App: React.FC = () => {
     void refreshGallery(activeSubjectId)
   }, [ready, activeSubjectId, settings.subjects, syncOverlaySubject, refreshGallery])
 
-  // 全局快捷键：Ctrl+K 唤出工具箱，Ctrl+V 剪贴板图片直接贴进题干
+  // 全局快捷键：Ctrl+K 唤出工具箱，Ctrl+O 打开本地 .md 文档，Ctrl+V 剪贴板图片直接贴进题干
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         const cur = useAppStore.getState().activeModal
         setActiveModal(cur === 'command' ? 'none' : 'command')
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
+        e.preventDefault()
+        void openMarkdownFileDialog()
       } else if (e.key === 'Escape') {
         const cur = useAppStore.getState().activeModal
         if (cur !== 'none') setActiveModal('none')
@@ -167,13 +206,33 @@ export const App: React.FC = () => {
       }
     }
 
+    const onWindowDragOver = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes('Files')) {
+        e.preventDefault()
+      }
+    }
+
+    const onWindowDrop = (e: DragEvent) => {
+      const mdFile = Array.from(e.dataTransfer?.files || []).find((f) =>
+        /\.(md|markdown|mdx|txt)$/i.test(f.name)
+      )
+      if (mdFile) {
+        e.preventDefault()
+        void openDroppedMarkdownFile(mdFile)
+      }
+    }
+
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('paste', onPaste)
+    window.addEventListener('dragover', onWindowDragOver)
+    window.addEventListener('drop', onWindowDrop)
     return () => {
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('paste', onPaste)
+      window.removeEventListener('dragover', onWindowDragOver)
+      window.removeEventListener('drop', onWindowDrop)
     }
-  }, [setActiveModal, addProblemImage])
+  }, [setActiveModal, setHeatmapOpen, addProblemImage, openMarkdownFileDialog, openDroppedMarkdownFile])
 
   const isInk = settings.canvas.theme === 'ink'
   const subjects = settings.subjects?.length ? settings.subjects : DEFAULT_SUBJECTS
@@ -247,6 +306,23 @@ export const App: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-1 pr-[136px] app-no-drag">
+          <button
+            onClick={() => {
+              if (!docReaderOpen) setDocReaderOpen(true)
+              else if (docReaderMinimized) setDocReaderMinimized(false)
+              else setDocReaderOpen(false)
+            }}
+            className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] transition ${
+              docReaderOpen && !docReaderMinimized
+                ? 'bg-sky-500/18 text-sky-600 dark:text-sky-300 font-medium'
+                : 'hover:bg-slate-500/10 opacity-75 hover:opacity-100'
+            }`}
+            title="打开/还原 Obsidian 风格 Markdown 文档阅读器（Ctrl+O 选文件，或直接把 .md 拖进窗口）"
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>{docReaderOpen && docReaderMinimized ? '还原文档' : '读文档'}</span>
+          </button>
+
           <button
             onClick={() => setActiveModal('command')}
             className="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-slate-500/10 text-[11px] opacity-75 hover:opacity-100"
@@ -332,6 +408,21 @@ export const App: React.FC = () => {
                   onClick={() => {
                     if (!isAct) void openRecord(rid)
                   }}
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    const menuW = 228
+                    const menuH = Math.min(360, 120 + subjects.length * 32)
+                    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8))
+                    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8))
+                    setTabContextMenu({
+                      recordId: rid,
+                      title: tabTitle,
+                      subjectId: tabSubj.id,
+                      x,
+                      y
+                    })
+                  }}
                   className={`group flex items-center gap-1.5 h-6 pl-2.5 pr-1.5 rounded-lg border text-[11px] cursor-pointer transition shrink-0 max-w-[190px] ${
                     isAct ? 'font-semibold shadow-xs' : 'opacity-65 hover:opacity-100 border-transparent hover:bg-slate-500/8'
                   }`}
@@ -344,7 +435,7 @@ export const App: React.FC = () => {
                         }
                       : undefined
                   }
-                  title={`[${tabSubj.name}] ${tabTitle}`}
+                  title={`[${tabSubj.name}] ${tabTitle}（右键可转移到其他科目）`}
                 >
                   <span
                     className="w-2 h-2 rounded-full shrink-0"
@@ -442,6 +533,11 @@ export const App: React.FC = () => {
       <main className="flex-1 flex min-h-0 relative">
         {ready ? (
           <>
+            {docReaderOpen && (
+              <Suspense fallback={null}>
+                <MarkdownReaderPane />
+              </Suspense>
+            )}
             <InkCanvas />
             <MentorSidebar />
           </>
@@ -467,6 +563,94 @@ export const App: React.FC = () => {
           {activeModal === 'stamp_workshop' && <StampWorkshopModal />}
           {activeModal === 'settings' && <SettingsModal />}
         </Suspense>
+      )}
+
+      {/* 笔记本标签右键菜单：快速转移到其他科目 */}
+      {tabContextMenu && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed z-[70] w-56 rounded-xl border shadow-xl backdrop-blur-md py-1.5 text-xs select-none"
+          style={{
+            left: tabContextMenu.x,
+            top: tabContextMenu.y,
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-primary)'
+          }}
+        >
+          <div
+            className="px-3 py-1.5 border-b mb-1"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            <div className="text-[11px] font-semibold truncate" title={tabContextMenu.title}>
+              {tabContextMenu.title}
+            </div>
+            <div className="text-[10px] opacity-55 flex items-center gap-1 mt-0.5">
+              <ArrowRightLeft className="w-3 h-3" />
+              <span>转移此笔记本到其他科目</span>
+            </div>
+          </div>
+
+          <div className="max-h-56 overflow-y-auto px-1 space-y-0.5">
+            {subjects
+              .filter((s) => s.id !== tabContextMenu.subjectId)
+              .map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => {
+                    const targetRid = tabContextMenu.recordId
+                    setTabContextMenu(null)
+                    void moveRecordToSubject(targetRid, s.id)
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left hover:bg-sky-500/12 transition"
+                >
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                    style={{ backgroundColor: s.color }}
+                  />
+                  <span className="truncate flex-1">{s.name}</span>
+                  <span className="text-[10px] opacity-45">移入</span>
+                </button>
+              ))}
+          </div>
+
+          <div
+            className="mt-1 pt-1 px-1 border-t space-y-0.5"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            <button
+              type="button"
+              onClick={async () => {
+                const targetRid = tabContextMenu.recordId
+                setTabContextMenu(null)
+                if (activeRecord?.id !== targetRid) {
+                  await openRecord(targetRid)
+                }
+                setActiveModal('history')
+              }}
+              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left opacity-80 hover:opacity-100 hover:bg-slate-500/10 transition"
+            >
+              <Sliders className="w-3.5 h-3.5 opacity-70" />
+              <span>在历史记忆库中管理</span>
+            </button>
+            {openRecordIds.length > 1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const targetRid = tabContextMenu.recordId
+                  setTabContextMenu(null)
+                  void closeRecordTab(targetRid)
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left text-rose-500 hover:bg-rose-500/12 transition"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>关闭此标签页</span>
+              </button>
+            )}
+          </div>
+        </div>
       )}
 
       {/* 轻提示 Toast */}

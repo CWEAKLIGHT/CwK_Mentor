@@ -140,6 +140,11 @@ export interface PinnedCard {
   height?: number
   title: string
   markdown: string
+  kind?: 'note' | 'markdown_doc'
+  sourceFilePath?: string
+  fontScale?: number
+  collapsed?: boolean
+  locked?: boolean
   createdAt: number
 }
 
@@ -377,4 +382,83 @@ export interface TestConnectionResult {
   message: string
   details?: string
   models?: string[]
+}
+
+// ==================== 本地 Markdown 文档阅读器 ====================
+
+export interface MarkdownFileData {
+  path: string
+  name: string
+  dir: string
+  content: string
+  mtimeMs: number
+}
+
+export interface MarkdownFolderEntry {
+  path: string
+  name: string
+  relativePath: string
+  mtimeMs: number
+}
+
+export interface MarkdownFolderData {
+  dir: string
+  name: string
+  files: MarkdownFolderEntry[]
+}
+
+export type ReaderHighlightColor = 'yellow' | 'pink' | 'cyan' | 'green'
+
+export interface ReaderHighlight {
+  id: string
+  quote: string
+  prefix: string
+  suffix: string
+  color: ReaderHighlightColor
+  note: string
+  createdAt: number
+  updatedAt: number
+}
+
+export interface ReaderInkPoint {
+  rx: number // 0..1 相对正文区宽度比例
+  ry: number // 0..1 相对正文区总高度比例
+}
+
+export interface ReaderInkStroke {
+  id: string
+  tool: 'highlighter' | 'pen'
+  color: string
+  width: number
+  opacity: number
+  points: ReaderInkPoint[]
+}
+
+export interface ReaderAnnotationsData {
+  filePath: string
+  highlights: ReaderHighlight[]
+  strokes: ReaderInkStroke[]
+  updatedAt: number
+}
+
+export interface ReaderAiMessageInput {
+  role: 'user' | 'assistant'
+  content: string
+  images?: Array<{ dataUrl: string; label: string }>
+}
+
+export interface ReaderAiAskPayload {
+  requestId: string
+  docName: string
+  docContext?: string
+  selection?: string
+  customPrompt?: string
+  messages: ReaderAiMessageInput[]
+}
+
+export interface ReaderAiStreamEvent {
+  requestId: string
+  type: 'start' | 'delta' | 'thinking' | 'done' | 'error'
+  text?: string
+  error?: string
 }

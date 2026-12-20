@@ -4,13 +4,20 @@ import type {
   AppSettings,
   ChatMessage,
   MentorStreamEvent,
+  ReaderAiAskPayload,
+  ReaderAiStreamEvent,
   SendMentorPayload,
   TestConnectionResult
 } from '../../shared/types'
 import type { VaultStore } from '../vault/vaultStore'
 import { AcpClientManager } from './acpEngine'
 import { compactRecordMessages, findInvalidMessageIds } from './conversationTools'
-import { fetchAvailableModels, runDirectApiTurn, testDirectApiConnection } from './directApiEngine'
+import {
+  fetchAvailableModels,
+  runDirectApiTurn,
+  runQuickReaderAiStream,
+  testDirectApiConnection
+} from './directApiEngine'
 
 export class MentorService {
   private vault: VaultStore
@@ -62,6 +69,33 @@ export class MentorService {
     }
     if (recordId) {
       void this.acp.cancelRecordSession(recordId)
+    }
+  }
+
+  /**
+   * 文档阅读器独立悬浮窗 AI 问答（流式输出，不污染画布记录）
+   */
+  async askReaderAi(
+    payload: ReaderAiAskPayload,
+    emit: (event: ReaderAiStreamEvent) => void
+  ): Promise<void> {
+    const settings = this.vault.getSettings()
+    const ctrl = new AbortController()
+    this.activeControllers.set(payload.requestId, ctrl)
+    try {
+      await runQuickReaderAiStream(settings, payload, emit, ctrl.signal)
+    } catch (err: any) {
+      if (ctrl.signal.aborted) {
+        emit({ requestId: payload.requestId, type: 'done' })
+      } else {
+        emit({
+          requestId: payload.requestId,
+          type: 'error',
+          error: err?.message || String(err) || 'AI 请求失败'
+        })
+      }
+    } finally {
+      this.activeControllers.delete(payload.requestId)
     }
   }
 

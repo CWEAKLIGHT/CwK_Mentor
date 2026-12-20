@@ -2,6 +2,8 @@ import crypto from 'crypto'
 import type {
   AppSettings,
   MentorStreamEvent,
+  ReaderAiAskPayload,
+  ReaderAiStreamEvent,
   SendMentorPayload,
   StudyRecord,
   TestConnectionResult,
@@ -431,4 +433,109 @@ export async function runDirectApiTurn(params: {
   }
 
   return { content: fullContent, thinking: fullThinking, toolEvents }
+}
+
+/**
+ * 阅读器悬浮窗独立答疑流：不读写学习记录，不污染右侧画布对话历史
+ */
+export async function runQuickReaderAiStream(
+  settings: AppSettings,
+  payload: ReaderAiAskPayload,
+  emit: (event: ReaderAiStreamEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const { api } = settings
+  if (!api.baseUrl.trim() || !api.apiKey.trim()) {
+    throw new Error('请先在设置中心配置 Direct API 地址与 API Key，即可在阅读器悬浮窗直接问导师')
+  }
+
+  const url = resolveChatCompletionsUrl(api.baseUrl)
+  const systemLines = [
+    '你是 CwK_Mentor 内置的理工科复习伴学导师。学生正在阅读一份 Markdown 复习文档，通过悬浮问答窗向你实时提问。',
+    '要求：回答简洁直击重点、通俗易懂，善用分点、小表格、代码示例或 $LaTeX$ 公式；如果学生划选了文档片段，请围绕该片段给出直观解释、易错提醒和简短示例。',
+    `当前文档：《${payload.docName || '未命名文档'}》`
+  ]
+  if (payload.selection?.trim()) {
+    systemLines.push(`\n【学生划选的重点片段】\n${payload.selection.slice(0, 2000)}`)
+  }
+  if (payload.docContext?.trim()) {
+    systemLines.push(`\n【文档上下文节选（供参考）】\n${payload.docContext.slice(0, 3500)}`)
+  }
+  if (payload.customPrompt?.trim()) {
+    systemLines.push(`\n【本次提问额外要求（用户自定义提示词）】\n${payload.customPrompt.trim().slice(0, 1200)}`)
+  }
+  if (settings.customSystemPrompt?.trim()) {
+    systemLines.push(`\n【用户附加偏好】\n${settings.customSystemPrompt.trim().slice(0, 600)}`)
+  }
+
+  const messages: Array<Record<string, any>> = [
+    { role: 'system', content: systemLines.join('\n') },
+    ...payload.messages.slice(-12).map((m) => {
+      if (m.role === 'user' && Array.isArray(m.images) && m.images.length > 0) {
+        const parts: Array<Record<string, any>> = []
+        if (m.content.trim()) {
+          parts.push({ type: 'text', text: m.content })
+        }
+        for (const img of m.images.slice(0, 4)) {
+          if (img?.dataUrl) {
+            parts.push({
+              type: 'image_url',
+              image_url: { url: img.dataUrl }
+            })
+          }
+        }
+        return { role: 'user', content: parts }
+      }
+      return {
+        role: m.role,
+        content: m.content
+      }
+    })
+  ]
+
+  const bodyObj = buildChatRequestBody({
+    model: api.model || 'gpt-4o',
+    messages,
+    temperature: api.temperature ?? 0.3,
+    maxTokens: Math.min(api.maxTokens || 2048, 4096),
+    stream: true
+  })
+
+  emit({ requestId: payload.requestId, type: 'start' })
+
+  await requestSseStream(
+    {
+      url,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${api.apiKey.trim()}`
+      },
+      body: JSON.stringify(bodyObj),
+      proxy: api.proxy,
+      signal,
+      timeoutMs: 180_000
+    },
+    (rawData) => {
+      if (rawData === '[DONE]') return
+      let chunk: any
+      try {
+        chunk = JSON.parse(rawData)
+      } catch {
+        return
+      }
+      const delta = chunk?.choices?.[0]?.delta
+      if (!delta) return
+
+      const reasoning = delta.reasoning_content || delta.thinking
+      if (typeof reasoning === 'string' && reasoning) {
+        emit({ requestId: payload.requestId, type: 'thinking', text: reasoning })
+      }
+      if (typeof delta.content === 'string' && delta.content) {
+        emit({ requestId: payload.requestId, type: 'delta', text: delta.content })
+      }
+    }
+  )
+
+  emit({ requestId: payload.requestId, type: 'done' })
 }

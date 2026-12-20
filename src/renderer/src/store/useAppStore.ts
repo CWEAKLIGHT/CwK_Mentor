@@ -10,6 +10,8 @@ import {
   type CanvasStamp,
   type CustomStampDef,
   type GalleryItem,
+  type MarkdownFileData,
+  type MarkdownFolderData,
   type MasteryLevel,
   type MentorActionMode,
   type MentorStreamEvent,
@@ -26,6 +28,7 @@ import { createDefaultSettings } from '../../../shared/defaults'
 import {
   ensureRecordInSubjectTabs,
   isItemInDraftVersion,
+  moveRecordInSubjectTabs,
   pickSubjectTargetRecordId,
   reconcileSubjectTabs,
   removeDraftVersionFromRecord,
@@ -81,6 +84,16 @@ interface AppState {
   heatmapOpen: boolean
   toast: string | null
 
+  // Obsidian 风格 Markdown 文档阅读器状态
+  docReaderOpen: boolean
+  docReaderExpanded: boolean
+  docReaderMinimized: boolean
+  docReaderWidth: number
+  boldBeigeHighlight: boolean
+  docReaderFile: MarkdownFileData | null
+  docReaderFolder: MarkdownFolderData | null
+  docReaderRecent: Array<{ path: string; name: string; dir: string; openedAt: number }>
+
   // 画板交互状态
   tool: CanvasTool
   penColor: string
@@ -118,6 +131,17 @@ interface AppState {
   showToast(msg: string): void
   setMentorOpen(open: boolean): void
   toggleAlwaysOnTop(): Promise<void>
+  setDocReaderOpen(open: boolean): void
+  setDocReaderExpanded(expanded: boolean): void
+  setDocReaderMinimized(minimized: boolean): void
+  setDocReaderWidth(width: number): void
+  setBoldBeigeHighlight(enabled: boolean): void
+  openMarkdownFileDialog(): Promise<void>
+  openMarkdownFolderDialog(): Promise<void>
+  openMarkdownByPath(filePath: string): Promise<void>
+  openDroppedMarkdownFile(file: File): Promise<void>
+  refreshCurrentMarkdownFile(): Promise<void>
+  removeRecentMarkdown(filePath: string): void
   setActiveModal(modal: ActiveModal, settingsTab?: SettingsTab): void
   setStampRibbonMode(mode: StampRibbonMode): void
   setHeatmapOpen(open: boolean): void
@@ -133,6 +157,7 @@ interface AppState {
   openRecord(id: string): Promise<void>
   closeRecordTab(id: string): Promise<void>
   createNewRecord(subject?: SubjectId, title?: string): Promise<void>
+  moveRecordToSubject(id: string, targetSubjectId: SubjectId): Promise<void>
   deleteRecord(id: string): Promise<void>
   addRecordTag(tag: string): void
   removeRecordTag(tag: string): void
@@ -171,11 +196,21 @@ interface AppState {
     patch: Partial<Pick<CanvasImageItem, 'x' | 'y' | 'width' | 'height' | 'caption' | 'locked'>>
   ): void
   removeCanvasImage(id: string): void
-  pinCardToCanvas(title: string, markdown: string): void
+  pinCardToCanvas(
+    title: string,
+    markdown: string,
+    options?: Partial<Pick<PinnedCard, 'kind' | 'sourceFilePath' | 'width' | 'height' | 'fontScale'>>
+  ): void
+  pinMarkdownFileToDraft(): Promise<void>
   updatePinnedCardPos(id: string, x: number, y: number): void
   updatePinnedCard(
     id: string,
-    patch: Partial<Pick<PinnedCard, 'x' | 'y' | 'width' | 'height' | 'title' | 'markdown'>>
+    patch: Partial<
+      Pick<
+        PinnedCard,
+        'x' | 'y' | 'width' | 'height' | 'title' | 'markdown' | 'fontScale' | 'collapsed' | 'locked' | 'sourceFilePath'
+      >
+    >
   ): void
   removePinnedCard(id: string): void
   setCanvasViewport(vp: { x: number; y: number; scale: number; width: number; height: number }): void
@@ -253,6 +288,57 @@ function persistSubjectTabs(state: SubjectTabsState): void {
   } catch {}
 }
 
+const RECENT_MD_KEY = 'cwk_recent_markdown_v1'
+const BOLD_BEIGE_KEY = 'cwk_reader_bold_beige_v1'
+
+function loadBoldBeigeHighlight(): boolean {
+  try {
+    return localStorage.getItem(BOLD_BEIGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+interface RecentMarkdownItem {
+  path: string
+  name: string
+  dir: string
+  openedAt: number
+}
+
+function loadRecentMarkdown(): RecentMarkdownItem[] {
+  try {
+    const raw = localStorage.getItem(RECENT_MD_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter(
+      (x): x is RecentMarkdownItem =>
+        Boolean(x && typeof x.path === 'string' && typeof x.name === 'string')
+    )
+  } catch {
+    return []
+  }
+}
+
+function persistRecentMarkdown(items: RecentMarkdownItem[]): void {
+  try {
+    localStorage.setItem(RECENT_MD_KEY, JSON.stringify(items.slice(0, 16)))
+  } catch {}
+}
+
+function pushRecentMarkdown(
+  prev: RecentMarkdownItem[],
+  file: MarkdownFileData
+): RecentMarkdownItem[] {
+  if (!file.path) return prev
+  const next = [
+    { path: file.path, name: file.name, dir: file.dir, openedAt: Date.now() },
+    ...prev.filter((item) => item.path.toLowerCase() !== file.path.toLowerCase())
+  ].slice(0, 16)
+  persistRecentMarkdown(next)
+  return next
+}
+
 function buildCanvasPatch(rec: StudyRecord, includeTags = false) {
   return {
     title: rec.title,
@@ -294,6 +380,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   stampRibbonMode: 'blank',
   heatmapOpen: false,
   toast: null,
+
+  docReaderOpen: false,
+  docReaderExpanded: false,
+  docReaderMinimized: false,
+  docReaderWidth: 480,
+  boldBeigeHighlight: loadBoldBeigeHighlight(),
+  docReaderFile: null,
+  docReaderFolder: null,
+  docReaderRecent: loadRecentMarkdown(),
 
   tool: 'pen',
   penColor: '#1e293b',
@@ -376,6 +471,137 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setMentorOpen: (open) => set({ mentorOpen: open }),
+
+  setDocReaderOpen: (open) =>
+    set((s) => ({
+      docReaderOpen: open,
+      docReaderMinimized: open ? false : s.docReaderMinimized
+    })),
+  setDocReaderExpanded: (expanded) =>
+    set({
+      docReaderExpanded: expanded,
+      docReaderMinimized: false
+    }),
+  setDocReaderMinimized: (minimized) =>
+    set({
+      docReaderMinimized: minimized,
+      docReaderExpanded: minimized ? false : get().docReaderExpanded
+    }),
+  setDocReaderWidth: (width) =>
+    set({ docReaderWidth: Math.max(320, Math.min(960, Math.round(width))) }),
+  setBoldBeigeHighlight: (enabled) => {
+    try {
+      localStorage.setItem(BOLD_BEIGE_KEY, enabled ? '1' : '0')
+    } catch {}
+    set({ boldBeigeHighlight: enabled })
+  },
+
+  openMarkdownFileDialog: async () => {
+    const file = await window.cwk.pickMarkdownFile()
+    if (!file) return
+    const recent = pushRecentMarkdown(get().docReaderRecent, file)
+    set({
+      docReaderFile: file,
+      docReaderOpen: true,
+      docReaderMinimized: false,
+      docReaderRecent: recent
+    })
+    // 如果还没挂载文件夹，或文件不在当前文件夹下，自动列出同级文件夹方便切换
+    const curDir = get().docReaderFolder?.dir
+    if (!curDir || !file.path.toLowerCase().startsWith(curDir.toLowerCase())) {
+      const folder = await window.cwk.listMarkdownFolder(file.dir)
+      if (folder) set({ docReaderFolder: folder })
+    }
+    get().showToast(`已打开文档：${file.name}`)
+  },
+
+  openMarkdownFolderDialog: async () => {
+    const folder = await window.cwk.pickMarkdownFolder()
+    if (!folder) return
+    set({ docReaderFolder: folder, docReaderOpen: true, docReaderMinimized: false })
+    if (folder.files.length === 0) {
+      get().showToast(`文件夹「${folder.name}」下暂无 .md 文档`)
+      return
+    }
+    const first = await window.cwk.readMarkdownFile(folder.files[0].path)
+    if (first) {
+      const recent = pushRecentMarkdown(get().docReaderRecent, first)
+      set({ docReaderFile: first, docReaderRecent: recent })
+    }
+    get().showToast(`已载入笔记库「${folder.name}」（共 ${folder.files.length} 篇）`)
+  },
+
+  openMarkdownByPath: async (filePath) => {
+    const file = await window.cwk.readMarkdownFile(filePath)
+    if (!file) {
+      get().showToast('未能读取该文档（文件可能已移动或删除）')
+      return
+    }
+    const recent = pushRecentMarkdown(get().docReaderRecent, file)
+    set({
+      docReaderFile: file,
+      docReaderOpen: true,
+      docReaderMinimized: false,
+      docReaderRecent: recent
+    })
+    const curDir = get().docReaderFolder?.dir
+    if (!curDir || !file.path.toLowerCase().startsWith(curDir.toLowerCase())) {
+      const folder = await window.cwk.listMarkdownFolder(file.dir)
+      if (folder) set({ docReaderFolder: folder })
+    }
+  },
+
+  openDroppedMarkdownFile: async (file) => {
+    const nativePath = window.cwk.getPathForFile(file)
+    if (nativePath) {
+      await get().openMarkdownByPath(nativePath)
+      return
+    }
+    try {
+      const content = await file.text()
+      set({
+        docReaderFile: {
+          path: '',
+          name: file.name,
+          dir: '',
+          content,
+          mtimeMs: file.lastModified || Date.now()
+        },
+        docReaderOpen: true,
+        docReaderMinimized: false
+      })
+      get().showToast(`已打开文档：${file.name}`)
+    } catch {
+      get().showToast('读取拖入的文档失败')
+    }
+  },
+
+  refreshCurrentMarkdownFile: async () => {
+    const cur = get().docReaderFile
+    if (!cur?.path) {
+      get().showToast('当前文档为临时拖入内容，无可刷新路径')
+      return
+    }
+    const updated = await window.cwk.readMarkdownFile(cur.path)
+    if (!updated) {
+      get().showToast('刷新失败：原文件不存在或无读取权限')
+      return
+    }
+    set({ docReaderFile: updated })
+    if (get().docReaderFolder?.dir) {
+      const folder = await window.cwk.listMarkdownFolder(get().docReaderFolder!.dir)
+      if (folder) set({ docReaderFolder: folder })
+    }
+    get().showToast('已同步最新文档内容')
+  },
+
+  removeRecentMarkdown: (filePath) => {
+    const next = get().docReaderRecent.filter(
+      (item) => item.path.toLowerCase() !== filePath.toLowerCase()
+    )
+    persistRecentMarkdown(next)
+    set({ docReaderRecent: next })
+  },
 
   toggleAlwaysOnTop: async () => {
     const next = !get().alwaysOnTop
@@ -559,6 +785,63 @@ export const useAppStore = create<AppState>((set, get) => ({
     for (const ci of rec.canvasImages) void get().ensureAssetLoaded(ci.assetName)
     get().syncOverlaySubject()
     await get().refreshGallery(recSubj)
+  },
+
+  moveRecordToSubject: async (id, targetSubjectId) => {
+    await get().flushPendingSave()
+    const subjects = get().settings.subjects?.length ? get().settings.subjects : DEFAULT_SUBJECTS
+    const targetSubjId = resolveSubjectId(targetSubjectId, subjects)
+    const targetSubjInfo = subjects.find((s) => s.id === targetSubjId) || subjects[0]
+
+    const curActive = get().activeRecord
+    const isMovingActive = curActive?.id === id
+    const existingSummary = get().records.find((r) => r.id === id)
+    const prevSubjId = resolveSubjectId(
+      isMovingActive ? curActive?.subject : existingSummary?.subject,
+      subjects
+    )
+
+    if (prevSubjId === targetSubjId) {
+      get().showToast(`该笔记已在「${targetSubjInfo.name}」中`)
+      return
+    }
+
+    const updated = await window.cwk.patchRecord(id, { subject: targetSubjId })
+    if (!updated) {
+      get().showToast('转移失败：未找到该笔记记录')
+      return
+    }
+
+    const records = await window.cwk.listRecords()
+    const prevTabState: SubjectTabsState = {
+      activeSubjectId: get().activeSubjectId,
+      openTabsBySubject: get().openTabsBySubject,
+      lastActiveBySubject: get().lastActiveBySubject
+    }
+    const nextTabState = moveRecordInSubjectTabs(
+      prevTabState,
+      id,
+      targetSubjId,
+      isMovingActive
+    )
+    persistSubjectTabs(nextTabState)
+
+    set({
+      records,
+      activeRecord: isMovingActive ? updated : curActive,
+      activeSubjectId: nextTabState.activeSubjectId,
+      openTabsBySubject: nextTabState.openTabsBySubject,
+      lastActiveBySubject: nextTabState.lastActiveBySubject,
+      openRecordIds: nextTabState.openTabsBySubject[nextTabState.activeSubjectId] || []
+    })
+
+    if (isMovingActive) {
+      get().syncOverlaySubject()
+      await get().refreshGallery(targetSubjId)
+    }
+
+    const title = updated.title || existingSummary?.title || '未命名笔记'
+    get().showToast(`已将「${title}」转移至「${targetSubjInfo.name}」`)
   },
 
   closeRecordTab: async (id) => {
@@ -1127,11 +1410,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     )
   },
 
-  pinCardToCanvas: (title, markdown) => {
+  pinCardToCanvas: (title, markdown, options) => {
     const rec = get().activeRecord
     if (!rec) return
     const hasTable = /\|.+\|\s*\n\s*\|[-:\s|]+\|/.test(markdown)
-    const defaultWidth = hasTable ? 480 : 380
+    const isDoc = options?.kind === 'markdown_doc'
+    const defaultWidth = options?.width ?? (isDoc ? 540 : hasTable ? 480 : 380)
+    const defaultHeight = options?.height ?? (isDoc ? 480 : undefined)
     const vp = latestCanvasViewport
     const sc = Math.max(0.25, vp.scale || 1)
     const activeVer = rec.activeDraftVersion
@@ -1146,13 +1431,32 @@ export const useAppStore = create<AppState>((set, get) => ({
       x: worldLeft,
       y: worldTop,
       width: defaultWidth,
+      height: defaultHeight,
       title,
       markdown,
+      kind: options?.kind || 'note',
+      sourceFilePath: options?.sourceFilePath,
+      fontScale: options?.fontScale ?? 100,
+      collapsed: false,
+      locked: false,
       createdAt: Date.now()
     }
     get().pushUndoSnapshot()
     get().mutateActiveRecord((r) => ({ ...r, pinnedCards: [...r.pinnedCards, card] }), true)
-    get().showToast('已将导师要点钉在当前草稿视口（可拖动、缩放或点 × 删除）')
+    get().showToast(
+      isDoc ? `已将「${title}」放入当前草稿小窗口（可拖动、缩放、滚动阅读）` : '已将导师要点钉在当前草稿视口（可拖动、缩放或点 × 删除）'
+    )
+  },
+
+  pinMarkdownFileToDraft: async () => {
+    const file = await window.cwk.pickMarkdownFile()
+    if (!file) return
+    get().pinCardToCanvas(file.name.replace(/\.(md|markdown|mdx)$/i, ''), file.content, {
+      kind: 'markdown_doc',
+      sourceFilePath: file.path,
+      width: 540,
+      height: 480
+    })
   },
 
   updatePinnedCardPos: (id, x, y) => {

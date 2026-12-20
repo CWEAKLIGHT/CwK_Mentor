@@ -4,6 +4,7 @@ import {
   Grid3X3,
   TrendingUp,
   BookMarked,
+  BookOpen,
   SlidersHorizontal,
   Camera,
   FilePlus2,
@@ -39,6 +40,7 @@ export const CommandPalette: React.FC = () => {
   const updateSettings = useAppStore((s) => s.updateSettings)
   const createNewRecord = useAppStore((s) => s.createNewRecord)
   const addProblemImage = useAppStore((s) => s.addProblemImage)
+  const setDocReaderOpen = useAppStore((s) => s.setDocReaderOpen)
 
   const [selectedId, setSelectedId] = useState<string>('circuits')
 
@@ -162,6 +164,28 @@ export const CommandPalette: React.FC = () => {
       accent: '#10b981',
       icon: <BookMarked className="w-4 h-4 text-emerald-500" />,
       action: () => setActiveModal('history')
+    },
+    {
+      id: 'markdown_reader',
+      category: '学习与记忆',
+      title: 'Markdown 文档阅读器',
+      badge: 'Ctrl+O / 拖入',
+      shortDesc: '像 Obsidian 一样阅读本地 .md 笔记、大纲、流程图与公式',
+      detailTitle: 'Obsidian 风格本地 Markdown 复习阅读器',
+      detailBody:
+        '无需切换外部阅读软件，直接打开本地 .md 提纲或整个笔记文件夹。支持左侧自动大纲跳转、Mermaid 流程图、彩色 Callout 提示框与 LaTeX 公式；并排模式下可以边看复习提纲、边在画布默写，还能划选段落直接问 AI 导师或钉成画布卡片。',
+      highlights: [
+        '按 Ctrl+O 选文件，或直接把 .md 文件拖进 CwK_Mentor 窗口自动渲染',
+        '支持打开整个文件夹浏览所有 .md 文档，并记住最近打开历史',
+        '支持一键切换「并排对照」与「宽屏沉浸」两种阅读模式'
+      ],
+      shortcutHint: 'Ctrl+O',
+      accent: '#0ea5e9',
+      icon: <BookOpen className="w-4 h-4 text-sky-500" />,
+      action: () => {
+        setActiveModal('none')
+        setDocReaderOpen(true)
+      }
     },
     {
       id: 'capture',

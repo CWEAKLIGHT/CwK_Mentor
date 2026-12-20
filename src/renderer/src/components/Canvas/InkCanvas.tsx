@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   PenTool,
   Highlighter,
@@ -20,10 +20,18 @@ import {
   ZoomIn,
   ZoomOut,
   Pencil,
-  Lock
+  Lock,
+  Unlock,
+  FileText,
+  ListTree,
+  ChevronDown,
+  ChevronUp,
+  RefreshCw,
+  BookOpen
 } from 'lucide-react'
-import type { CanvasImageItem, CanvasStamp, Stroke, StrokePoint } from '../../../../shared/types'
+import type { CanvasImageItem, CanvasStamp, PinnedCard, Stroke, StrokePoint } from '../../../../shared/types'
 import { isItemInDraftVersion } from '../../../../shared/draftIsolation'
+import { extractMarkdownHeadings } from '../../../../shared/markdownUtils'
 import { getPenMappedAction, resolvePenButtons } from '../../../../shared/penButton'
 import { useAppStore } from '../../store/useAppStore'
 import { drawStampSymbol, getStampHitRadius } from './circuitSymbols'
@@ -151,6 +159,10 @@ export const InkCanvas: React.FC = () => {
   const registerCanvasSnapshotFn = useAppStore((s) => s.registerCanvasSnapshotFn)
   const updatePinnedCard = useAppStore((s) => s.updatePinnedCard)
   const removePinnedCard = useAppStore((s) => s.removePinnedCard)
+  const pinMarkdownFileToDraft = useAppStore((s) => s.pinMarkdownFileToDraft)
+  const openMarkdownByPath = useAppStore((s) => s.openMarkdownByPath)
+  const boldBeigeHighlight = useAppStore((s) => s.boldBeigeHighlight)
+  const setBoldBeigeHighlight = useAppStore((s) => s.setBoldBeigeHighlight)
   const setCanvasViewport = useAppStore((s) => s.setCanvasViewport)
 
   const containerRef = useRef<HTMLDivElement>(null)
@@ -1244,6 +1256,16 @@ export const InkCanvas: React.FC = () => {
             <span>新草稿</span>
           </button>
 
+          <button
+            type="button"
+            onClick={() => void pinMarkdownFileToDraft()}
+            className="ml-0.5 px-2 py-0.5 rounded-lg text-xs text-sky-600 dark:text-sky-300 bg-sky-500/10 hover:bg-sky-500/20 flex items-center gap-1 transition shrink-0 font-medium"
+            title="选择本地 .md 文档作为可交互小窗口放进当前草稿（类似贴图，可拖动、缩放、滚动阅读、锁定）"
+          >
+            <FileText className="w-3 h-3" />
+            <span>+ 贴 .md</span>
+          </button>
+
           {/* 右侧画布缩放快捷控件（专为数位板笔设计，无滚轮也能轻松调节画布大小） */}
           <div
             className="ml-auto flex items-center gap-0.5 pl-2 shrink-0"
@@ -1390,7 +1412,7 @@ export const InkCanvas: React.FC = () => {
           )}
         </div>
 
-      {/* 钉在画布上的 AI 要点/公式卡片（世界坐标：按当前草稿版本独立，完全跟随画布平移与缩放） */}
+      {/* 钉在画布上的 AI 要点 / 可交互 .md 文档小窗口（世界坐标：按当前草稿版本独立，完全跟随画布平移与缩放） */}
       {activeRecord?.pinnedCards
         .filter((card) => isItemInDraftVersion(card, activeRecord.activeDraftVersion))
         .map((card) => (
@@ -1398,9 +1420,20 @@ export const InkCanvas: React.FC = () => {
             key={card.id}
             card={card}
             viewport={viewport}
+            baseFontSize={settings.canvas.fontSize || 14}
+            boldBeigeHighlight={boldBeigeHighlight}
+            onToggleBoldBeige={() => setBoldBeigeHighlight(!boldBeigeHighlight)}
             onBeforeMutate={pushUndoSnapshot}
             onUpdate={(patch) => updatePinnedCard(card.id, patch)}
             onRemove={() => removePinnedCard(card.id)}
+            onOpenInReader={
+              card.sourceFilePath
+                ? () => {
+                    void openMarkdownByPath(card.sourceFilePath!)
+                  }
+                : undefined
+            }
+            onToast={showToast}
           />
         ))}
 
@@ -1916,17 +1949,44 @@ export const InkCanvas: React.FC = () => {
 }
 
 const PinnedFormulaCard: React.FC<{
-  card: { id: string; x: number; y: number; width: number; height?: number; title: string; markdown: string }
+  card: PinnedCard
   viewport: Viewport
+  baseFontSize: number
+  boldBeigeHighlight: boolean
+  onToggleBoldBeige: () => void
   onBeforeMutate: () => void
-  onUpdate: (patch: { x?: number; y?: number; width?: number; height?: number }) => void
+  onUpdate: (
+    patch: Partial<
+      Pick<PinnedCard, 'x' | 'y' | 'width' | 'height' | 'markdown' | 'fontScale' | 'collapsed' | 'locked'>
+    >
+  ) => void
   onRemove: () => void
-}> = ({ card, viewport, onBeforeMutate, onUpdate, onRemove }) => {
+  onOpenInReader?: () => void
+  onToast: (msg: string) => void
+}> = ({
+  card,
+  viewport,
+  baseFontSize,
+  boldBeigeHighlight,
+  onToggleBoldBeige,
+  onBeforeMutate,
+  onUpdate,
+  onRemove,
+  onOpenInReader,
+  onToast
+}) => {
   const bodyRef = useRef<HTMLDivElement>(null)
-  const cardWidth = Math.max(280, card.width || 380)
+  const [tocOpen, setTocOpen] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+
+  const isDoc = card.kind === 'markdown_doc' || Boolean(card.sourceFilePath)
+  const cardWidth = Math.max(280, card.width || (isDoc ? 540 : 380))
+  const fontScale = card.fontScale && card.fontScale >= 70 && card.fontScale <= 160 ? card.fontScale : 100
+  const effectiveFontPx = Math.round(baseFontSize * (fontScale / 100) * 10) / 10
+  const headings = useMemo(() => extractMarkdownHeadings(card.markdown || ''), [card.markdown])
 
   const startMove = (e: React.PointerEvent) => {
-    if (e.button !== 0) return
+    if (e.button !== 0 || card.locked) return
     e.preventDefault()
     e.stopPropagation()
     onBeforeMutate()
@@ -1950,18 +2010,18 @@ const PinnedFormulaCard: React.FC<{
   }
 
   const startResize = (e: React.PointerEvent) => {
-    if (e.button !== 0) return
+    if (e.button !== 0 || card.locked) return
     e.preventDefault()
     e.stopPropagation()
     onBeforeMutate()
     const sx = e.clientX
     const sy = e.clientY
     const ow = cardWidth
-    const oh = card.height || bodyRef.current?.offsetHeight || 260
+    const oh = card.height || bodyRef.current?.offsetHeight || 340
     const sc = Math.max(0.25, viewport.scale || 1)
     const onMove = (ev: PointerEvent) => {
-      const nextW = Math.max(280, Math.min(920, Math.round(ow + (ev.clientX - sx) / sc)))
-      const nextH = Math.max(120, Math.min(900, Math.round(oh + (ev.clientY - sy) / sc)))
+      const nextW = Math.max(280, Math.min(1200, Math.round(ow + (ev.clientX - sx) / sc)))
+      const nextH = Math.max(140, Math.min(1100, Math.round(oh + (ev.clientY - sy) / sc)))
       onUpdate({ width: nextW, height: nextH })
     }
     const onUp = () => {
@@ -1973,13 +2033,47 @@ const PinnedFormulaCard: React.FC<{
   }
 
   const stepWidth = (delta: number) => {
+    if (card.locked) return
     onBeforeMutate()
-    onUpdate({ width: Math.max(280, Math.min(920, cardWidth + delta)) })
+    onUpdate({ width: Math.max(280, Math.min(1200, cardWidth + delta)) })
+  }
+
+  const stepFont = (delta: number) => {
+    const next = Math.max(70, Math.min(160, fontScale + delta))
+    onUpdate({ fontScale: next })
+  }
+
+  const handleRefreshFromDisk = async () => {
+    if (!card.sourceFilePath || refreshing) return
+    setRefreshing(true)
+    try {
+      const fresh = await window.cwk.readMarkdownFile(card.sourceFilePath)
+      if (!fresh) {
+        onToast('刷新失败：原 .md 文件可能已移动或删除')
+        return
+      }
+      onUpdate({ markdown: fresh.content })
+      onToast(`已同步磁盘最新文档：${fresh.name}`)
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  const handleJumpHeading = (headingId: string) => {
+    setTocOpen(false)
+    const container = bodyRef.current
+    if (!container) return
+    const target = container.querySelector<HTMLElement>(`#${CSS.escape(headingId)}`)
+    if (target) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
   }
 
   return (
     <div
-      className="absolute z-20 rounded-xl border shadow-lg backdrop-blur-md flex flex-col"
+      className={`absolute z-20 rounded-xl border shadow-lg backdrop-blur-md flex flex-col ${
+        isDoc ? 'ring-1 ring-sky-500/20' : ''
+      }`}
       style={{
         left: card.x * viewport.scale + viewport.x,
         top: card.y * viewport.scale + viewport.y,
@@ -1987,103 +2081,281 @@ const PinnedFormulaCard: React.FC<{
         transform: `scale(${viewport.scale})`,
         transformOrigin: 'top left',
         backgroundColor: 'var(--bg-elevated)',
-        borderColor: 'var(--border-subtle)',
+        borderColor: isDoc ? 'rgba(14, 165, 233, 0.35)' : 'var(--border-subtle)',
         color: 'var(--text-primary)'
       }}
       onPointerDown={(e) => e.stopPropagation()}
       onPointerUp={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
     >
-      {/* 顶部标题栏：左侧拖动区与右侧按钮完全分离，杜绝拦截点击 */}
+      {/* 顶部标题栏：左侧拖动区 + 右侧交互工具（目录 / 字号 / 刷新 / 完整阅读 / 折叠 / 锁定 / 宽窄 / 删除） */}
       <div
-        className="flex items-center justify-between gap-2 px-2.5 py-1.5 border-b text-xs font-medium select-none rounded-t-xl"
+        className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 text-xs font-medium select-none ${
+          card.collapsed ? 'rounded-xl' : 'border-b rounded-t-xl'
+        }`}
         style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-surface)' }}
       >
         <div
           onPointerDown={startMove}
-          className="flex-1 min-w-0 flex items-center gap-1.5 cursor-move opacity-85 hover:opacity-100 py-0.5"
-          title="按住拖动卡片位置（跟随画布平移与缩放）"
+          className={`flex-1 min-w-0 flex items-center gap-1.5 py-0.5 ${
+            card.locked ? 'cursor-default opacity-80' : 'cursor-move opacity-85 hover:opacity-100'
+          }`}
+          title={
+            card.locked
+              ? '小窗已锁定（点击右侧锁图标解锁后可拖动或调大小）'
+              : '按住拖动小窗口位置（跟随画布平移与缩放）'
+          }
         >
-          <span className="opacity-50 tracking-tighter shrink-0">⋮⋮</span>
+          {!card.locked && <span className="opacity-50 tracking-tighter shrink-0">⋮⋮</span>}
+          {isDoc && <FileText className="w-3.5 h-3.5 text-sky-500 shrink-0" />}
           <span className="truncate">{card.title || '导师要点'}</span>
+          {isDoc && (
+            <span className="px-1 py-0.2 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300 text-[9px] font-mono shrink-0">
+              .md
+            </span>
+          )}
         </div>
 
         <div
           className="flex items-center gap-0.5 shrink-0"
           onPointerDown={(e) => e.stopPropagation()}
         >
+          {!card.collapsed && headings.length > 0 && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                setTocOpen((v) => !v)
+              }}
+              className={`p-1 rounded transition ${
+                tocOpen
+                  ? 'bg-sky-500/20 text-sky-600 dark:text-sky-300'
+                  : 'hover:bg-slate-500/15 opacity-70 hover:opacity-100'
+              }`}
+              title="章节目录快跳"
+            >
+              <ListTree className="w-3.5 h-3.5" />
+            </button>
+          )}
+
+          {!card.collapsed && (
+            <>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onToggleBoldBeige()
+                }}
+                className={`p-1 rounded transition flex items-center gap-0.5 ${
+                  boldBeigeHighlight
+                    ? 'bg-amber-300/25 text-amber-700 dark:text-amber-200'
+                    : 'hover:bg-slate-500/15 opacity-70 hover:opacity-100'
+                }`}
+                title={
+                  boldBeigeHighlight
+                    ? '已开启加粗重点米色荧光笔（点击关闭）'
+                    : '开启加粗重点自动米色荧光笔（忽略标题）'
+                }
+              >
+                <span
+                  className="w-2.5 h-2.5 rounded-full border border-amber-500/50"
+                  style={{ backgroundColor: '#eed9ae' }}
+                />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  stepFont(-10)
+                }}
+                className="px-1 py-0.5 rounded hover:bg-slate-500/15 text-[10px] font-semibold opacity-70 hover:opacity-100"
+                title={`缩小文字（当前 ${fontScale}%）`}
+              >
+                A-
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  stepFont(10)
+                }}
+                className="px-1 py-0.5 rounded hover:bg-slate-500/15 text-[10px] font-semibold opacity-70 hover:opacity-100"
+                title={`放大文字（当前 ${fontScale}%）`}
+              >
+                A+
+              </button>
+            </>
+          )}
+
+          {card.sourceFilePath && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                void handleRefreshFromDisk()
+              }}
+              className="p-1 rounded hover:bg-slate-500/15 opacity-70 hover:opacity-100"
+              title="从磁盘重新读取最新 .md 内容"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            </button>
+          )}
+
+          {onOpenInReader && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                onOpenInReader()
+              }}
+              className="p-1 rounded hover:bg-sky-500/15 text-sky-600 dark:text-sky-300 opacity-80 hover:opacity-100"
+              title="在完整阅读器中打开（支持荧光笔、批注与悬浮窗问导师）"
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+            </button>
+          )}
+
+          {!card.locked && !card.collapsed && (
+            <>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  stepWidth(-70)
+                }}
+                className="p-1 rounded hover:bg-slate-500/15 opacity-70 hover:opacity-100"
+                title="缩窄窗口"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  stepWidth(70)
+                }}
+                className="p-1 rounded hover:bg-slate-500/15 opacity-70 hover:opacity-100"
+                title="加宽窗口"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
+
           <button
             type="button"
             onClick={(e) => {
               e.stopPropagation()
-              stepWidth(-60)
+              setTocOpen(false)
+              onUpdate({ collapsed: !card.collapsed })
             }}
             className="p-1 rounded hover:bg-slate-500/15 opacity-70 hover:opacity-100"
-            title="缩窄卡片"
+            title={card.collapsed ? '展开小窗口' : '折叠成标题条（不挡画布）'}
           >
-            <ZoomOut className="w-3.5 h-3.5" />
+            {card.collapsed ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
           </button>
+
           <button
             type="button"
             onClick={(e) => {
               e.stopPropagation()
-              stepWidth(60)
+              onUpdate({ locked: !card.locked })
+              onToast(card.locked ? '已解锁小窗，可拖动或调整大小' : '已锁定小窗位置，防止书写误触')
             }}
-            className="p-1 rounded hover:bg-slate-500/15 opacity-70 hover:opacity-100"
-            title="加宽卡片"
+            className={`p-1 rounded transition ${
+              card.locked
+                ? 'bg-amber-500/20 text-amber-600 dark:text-amber-300'
+                : 'hover:bg-slate-500/15 opacity-70 hover:opacity-100'
+            }`}
+            title={card.locked ? '点击解锁窗口' : '锁定位置防止误拖'}
           >
-            <ZoomIn className="w-3.5 h-3.5" />
+            {card.locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
           </button>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation()
-              onRemove()
-            }}
-            className="p-1 rounded hover:bg-rose-500/20 text-rose-500/80 hover:text-rose-500 transition"
-            title="删除这张钉在画布的卡片"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
+
+          {!card.locked && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                onRemove()
+              }}
+              className="p-1 rounded hover:bg-rose-500/20 text-rose-500/80 hover:text-rose-500 transition"
+              title="从当前草稿移除此小窗口"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
-      {/* 卡片正文：完整 Markdown + KaTeX 渲染，带滚动防裁切 */}
-      <div
-        ref={bodyRef}
-        className="px-3.5 py-2.5 overflow-y-auto overflow-x-auto select-text"
-        style={{
-          height: card.height ? `${card.height}px` : undefined,
-          maxHeight: card.height ? undefined : '520px'
-        }}
-        onWheel={(e) => {
-          // 按住 Ctrl 时交给画布缩放；普通滚轮且内容可滚动时仅滚动卡片内部
-          if (e.ctrlKey || e.metaKey) return
-          const el = bodyRef.current
-          if (!el) return
-          if (el.scrollHeight > el.clientHeight + 2 || el.scrollWidth > el.clientWidth + 2) {
-            e.stopPropagation()
-          }
-        }}
-      >
-        <MarkdownMath content={card.markdown} />
-      </div>
+      {/* 可折叠的章节目录快跳浮层 */}
+      {!card.collapsed && tocOpen && headings.length > 0 && (
+        <div
+          className="px-2.5 py-2 border-b max-h-48 overflow-y-auto space-y-0.5 text-[11px] select-none"
+          style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+          onWheel={(e) => e.stopPropagation()}
+        >
+          {headings.map((h) => (
+            <button
+              key={h.id}
+              type="button"
+              onClick={() => handleJumpHeading(h.id)}
+              className="block w-full text-left py-0.5 rounded hover:bg-sky-500/15 hover:text-sky-600 dark:hover:text-sky-300 truncate opacity-85 hover:opacity-100"
+              style={{ paddingLeft: `${(h.level - 1) * 12 + 6}px` }}
+            >
+              {h.text}
+            </button>
+          ))}
+        </div>
+      )}
 
-      {/* 右下角拉伸手柄（可自由拖拽调整宽/高，双击恢复自动高度） */}
-      <div
-        onPointerDown={startResize}
-        onDoubleClick={(e) => {
-          e.stopPropagation()
-          onBeforeMutate()
-          onUpdate({ height: undefined })
-        }}
-        className="absolute right-0.5 bottom-0.5 w-4 h-4 cursor-nwse-resize flex items-end justify-end p-0.5 opacity-50 hover:opacity-100"
-        title="拖动调整卡片大小（双击恢复自适应高度）"
-      >
-        <svg viewBox="0 0 12 12" className="w-3 h-3 text-slate-400">
-          <path d="M10 2L2 10M10 6L6 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-        </svg>
-      </div>
+      {/* 小窗口正文：完整 Markdown + KaTeX + Mermaid + Callout 渲染，独立滚轮滚动 */}
+      {!card.collapsed && (
+        <div
+          ref={bodyRef}
+          className="px-3.5 py-2.5 overflow-y-auto overflow-x-auto select-text"
+          style={
+            {
+              height: card.height ? `${card.height}px` : undefined,
+              maxHeight: card.height ? undefined : '520px',
+              '--ui-font-size': `${effectiveFontPx}px`,
+              fontSize: `${effectiveFontPx}px`
+            } as React.CSSProperties
+          }
+          onWheel={(e) => {
+            if (e.ctrlKey || e.metaKey) return
+            const el = bodyRef.current
+            if (!el) return
+            if (el.scrollHeight > el.clientHeight + 2 || el.scrollWidth > el.clientWidth + 2) {
+              e.stopPropagation()
+            }
+          }}
+        >
+          <MarkdownMath
+            content={card.markdown}
+            enableHeadingIds
+            boldBeigeHighlight={boldBeigeHighlight}
+          />
+        </div>
+      )}
+
+      {/* 右下角拉伸手柄（未锁且未折叠时显示） */}
+      {!card.locked && !card.collapsed && (
+        <div
+          onPointerDown={startResize}
+          onDoubleClick={(e) => {
+            e.stopPropagation()
+            onBeforeMutate()
+            onUpdate({ height: undefined })
+          }}
+          className="absolute right-0.5 bottom-0.5 w-4 h-4 cursor-nwse-resize flex items-end justify-end p-0.5 opacity-50 hover:opacity-100"
+          title="拖动调整小窗口宽高（双击恢复自适应高度）"
+        >
+          <svg viewBox="0 0 12 12" className="w-3 h-3 text-slate-400">
+            <path d="M10 2L2 10M10 6L6 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+          </svg>
+        </div>
+      )}
     </div>
   )
 }

@@ -23,6 +23,7 @@ export const HistoryMemoryModal: React.FC = () => {
   const activeRecord = useAppStore((s) => s.activeRecord)
   const openRecord = useAppStore((s) => s.openRecord)
   const createNewRecord = useAppStore((s) => s.createNewRecord)
+  const moveRecordToSubject = useAppStore((s) => s.moveRecordToSubject)
   const deleteRecord = useAppStore((s) => s.deleteRecord)
   const createNewDraftVersion = useAppStore((s) => s.createNewDraftVersion)
   const setRecordMastery = useAppStore((s) => s.setRecordMastery)
@@ -437,6 +438,25 @@ export const HistoryMemoryModal: React.FC = () => {
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0">
+                        <select
+                          value={rec.subject}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => {
+                            const nextSubj = e.target.value as SubjectId
+                            if (nextSubj !== rec.subject) {
+                              void moveRecordToSubject(rec.id, nextSubj)
+                            }
+                          }}
+                          className="px-2 py-1 rounded-lg border text-[11px] bg-transparent outline-none cursor-pointer hover:bg-slate-500/10"
+                          style={{ borderColor: 'var(--border-subtle)' }}
+                          title="快速转移此笔记到其他科目"
+                        >
+                          {subjects.map((s) => (
+                            <option key={s.id} value={s.id} className="text-slate-900">
+                              移至：{s.short || s.name}
+                            </option>
+                          ))}
+                        </select>
                         <button
                           onClick={() => void startRedoRecord(rec.id)}
                           className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 font-medium"

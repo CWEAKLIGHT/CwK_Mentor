@@ -245,6 +245,36 @@ export function removeRecordFromSubjectTabs(
   }
 }
 
+/**
+ * 将某条笔记的标签页归属从一个科目迁移到另一个科目：
+ * - switchToTarget = true：自动切换到目标科目并聚焦该笔记（适用于转移当前正在看的笔记）
+ * - switchToTarget = false：静默从旧科目标签移除并加入目标科目标签，不打断当前视角
+ */
+export function moveRecordInSubjectTabs(
+  state: SubjectTabsState,
+  recordId: string,
+  targetSubjectId: SubjectId,
+  switchToTarget: boolean
+): SubjectTabsState {
+  if (switchToTarget) {
+    return ensureRecordInSubjectTabs(state, recordId, targetSubjectId)
+  }
+
+  const cleaned = removeRecordFromSubjectTabs(state, recordId)
+  const nextOpen: Record<SubjectId, string[]> = { ...cleaned.openTabsBySubject }
+  const targetTabs = nextOpen[targetSubjectId] ? [...nextOpen[targetSubjectId]] : []
+  if (!targetTabs.includes(recordId)) {
+    targetTabs.push(recordId)
+  }
+  nextOpen[targetSubjectId] = targetTabs
+
+  return {
+    activeSubjectId: cleaned.activeSubjectId,
+    openTabsBySubject: nextOpen,
+    lastActiveBySubject: cleaned.lastActiveBySubject
+  }
+}
+
 export function pickSubjectTargetRecordId(
   state: SubjectTabsState,
   subjectId: SubjectId,
