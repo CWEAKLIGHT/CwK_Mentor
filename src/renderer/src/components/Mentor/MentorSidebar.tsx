@@ -29,11 +29,16 @@ import {
 import type { MentorActionMode, ToolEventBadge } from '../../../../shared/types'
 import { resolvePenButtons, shouldToggleFloatBallFromSidebar } from '../../../../shared/penButton'
 import { useAppStore } from '../../store/useAppStore'
+import { startRobustPointerDrag } from '../../utils/pointerDrag'
 import { MarkdownMath } from '../Canvas/MarkdownMath'
 import { ChatJumpDots } from './ChatJumpDots'
 
-export const MentorSidebar: React.FC = () => {
-  const activeRecord = useAppStore((s) => s.activeRecord)
+export const MentorSidebar: React.FC = React.memo(() => {
+  const activeRecordId = useAppStore((s) => s.activeRecord?.id ?? null)
+  const activeRecordSubject = useAppStore((s) => s.activeRecord?.subject)
+  const activeRecordTitle = useAppStore((s) => s.activeRecord?.title ?? '')
+  const activeRecordMessages = useAppStore((s) => s.activeRecord?.messages)
+  const activeRecordProblemImages = useAppStore((s) => s.activeRecord?.problemImages)
   const settings = useAppStore((s) => s.settings)
   const acpStatus = useAppStore((s) => s.acpStatus)
   const mentorOpen = useAppStore((s) => s.mentorOpen)
@@ -110,15 +115,17 @@ export const MentorSidebar: React.FC = () => {
     if (listRef.current) {
       listRef.current.scrollTop = listRef.current.scrollHeight
     }
-  }, [activeRecord?.messages.length, streamingText, streamingThinking, streamingTools.length])
+  }, [activeRecordMessages?.length, streamingText, streamingThinking, streamingTools.length])
 
   useEffect(() => {
     setBatchMode(false)
     setSelectedMsgIds([])
     setConfirmClear(false)
-  }, [activeRecord?.id])
+  }, [activeRecordId])
 
-  if (!mentorOpen || !activeRecord) return null
+  if (!mentorOpen || !activeRecordId) return null
+  const messages = activeRecordMessages || []
+  const problemImages = activeRecordProblemImages || []
 
   const isStreaming = Boolean(streamingRequestId)
 
@@ -151,23 +158,23 @@ export const MentorSidebar: React.FC = () => {
     const startW = sidebarWidth
     let latestW = startW
 
-    const onMove = (ev: PointerEvent) => {
-      const maxW = Math.min(760, Math.round(window.innerWidth * 0.62))
-      latestW = Math.max(340, Math.min(maxW, startW + (startX - ev.clientX)))
-      setSidebarWidth(latestW)
-    }
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-      if (latestW !== settings.canvas.mentorWidth) {
-        void updateSettings({
-          ...settings,
-          canvas: { ...settings.canvas, mentorWidth: latestW }
-        })
+    startRobustPointerDrag({
+      pointerId: e.pointerId,
+      captureTarget: e.currentTarget,
+      onMove: (ev) => {
+        const maxW = Math.min(760, Math.round(window.innerWidth * 0.62))
+        latestW = Math.max(340, Math.min(maxW, startW + (startX - ev.clientX)))
+        setSidebarWidth(latestW)
+      },
+      onEnd: () => {
+        if (latestW !== settings.canvas.mentorWidth) {
+          void updateSettings({
+            ...settings,
+            canvas: { ...settings.canvas, mentorWidth: latestW }
+          })
+        }
       }
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
+    })
   }
 
   // 拖拽输入区顶部调高
@@ -176,16 +183,14 @@ export const MentorSidebar: React.FC = () => {
     e.preventDefault()
     const startY = e.clientY
     const startH = inputHeight
-    const onMove = (ev: PointerEvent) => {
-      const nextH = Math.max(88, Math.min(300, startH + (startY - ev.clientY)))
-      setInputHeight(nextH)
-    }
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
+    startRobustPointerDrag({
+      pointerId: e.pointerId,
+      captureTarget: e.currentTarget,
+      onMove: (ev) => {
+        const nextH = Math.max(88, Math.min(300, startH + (startY - ev.clientY)))
+        setInputHeight(nextH)
+      }
+    })
   }
 
   const handleSend = async (modeOverride?: MentorActionMode, presetText?: string) => {
@@ -377,7 +382,7 @@ export const MentorSidebar: React.FC = () => {
       {/* 左侧拖拽调宽手柄 */}
       <div
         onPointerDown={startWidthResize}
-        className="absolute left-0 top-0 bottom-0 w-1.5 -translate-x-1/2 cursor-col-resize z-20 hover:bg-sky-500/40 transition-colors"
+        className="absolute left-0 top-0 bottom-0 w-1.5 -translate-x-1/2 cursor-col-resize touch-none z-20 hover:bg-sky-500/40 transition-colors"
         title="左右拖动调整 AI 导师面板宽度"
       />
 
@@ -521,7 +526,7 @@ export const MentorSidebar: React.FC = () => {
           <button
             disabled={isStreaming}
             onClick={() => {
-              void createNewRecord(activeRecord.subject)
+              void createNewRecord(activeRecordSubject)
               showToast('已开新对话页（原笔记与对话保留在顶部标签栏）')
             }}
             className="p-1.5 rounded-lg hover:bg-sky-500/15 text-sky-600 dark:text-sky-300 opacity-85 hover:opacity-100 disabled:opacity-25 transition"
@@ -529,10 +534,10 @@ export const MentorSidebar: React.FC = () => {
           >
             <MessageSquarePlus className="w-3.5 h-3.5" />
           </button>
-          {activeRecord.messages.length > 0 && (
+          {messages.length > 0 && (
             <>
               <button
-                disabled={isStreaming || compacting || activeRecord.messages.length < 4}
+                disabled={isStreaming || compacting || messages.length < 4}
               onClick={() => void handleCompact()}
               className="p-1.5 rounded-lg hover:bg-slate-500/10 opacity-70 hover:opacity-100 disabled:opacity-25 transition"
               title="压缩对话：把较早的多轮聊天浓缩成高密度要点，节省 Token"
@@ -663,10 +668,10 @@ export const MentorSidebar: React.FC = () => {
         <div
           ref={listRef}
           className={`flex-1 overflow-y-auto px-4 ${
-            activeRecord.messages.filter((m) => m.role === 'user').length >= 2 ? 'pr-7' : ''
+            messages.filter((m) => m.role === 'user').length >= 2 ? 'pr-7' : ''
           } py-3.5 space-y-3.5 select-text`}
         >
-        {activeRecord.messages.length === 0 && !isStreaming && (
+        {messages.length === 0 && !isStreaming && (
           <div className="h-full flex flex-col items-center justify-center text-center px-6 opacity-60">
             <Sparkles className="w-8 h-8 mb-3 opacity-65" />
             <p className="text-sm font-medium mb-1.5">数位板演算 · AI 随时伴学</p>
@@ -679,7 +684,7 @@ export const MentorSidebar: React.FC = () => {
           </div>
         )}
 
-        {activeRecord.messages.map((msg, msgIdx) => {
+        {messages.map((msg, msgIdx) => {
           const isUser = msg.role === 'user'
           const isSystem = msg.role === 'system'
           const showThink = expandedThinking[msg.id]
@@ -691,21 +696,21 @@ export const MentorSidebar: React.FC = () => {
             relatedImageNames = msg.images || []
           } else if (!isSystem) {
             for (let k = msgIdx - 1; k >= 0; k--) {
-              const prev = activeRecord.messages[k]
+              const prev = messages[k]
               if (prev.role === 'user') {
                 relatedImageNames = prev.images || []
                 break
               }
             }
-            if (relatedImageNames.length === 0 && activeRecord.problemImages.length > 0) {
-              relatedImageNames = activeRecord.problemImages.map((p) => p.assetName)
+            if (relatedImageNames.length === 0 && problemImages.length > 0) {
+              relatedImageNames = problemImages.map((p) => p.assetName)
             }
           }
 
           const openRelatedFloatingImages = () => {
             if (relatedImageNames.length === 0) return
             void window.cwk.openImageViewer({
-              title: `${activeRecord.title || '提问附图'} · 独立悬浮对照窗`,
+              title: `${activeRecordTitle || '提问附图'} · 独立悬浮对照窗`,
               images: relatedImageNames.map((src, i) => ({
                 src,
                 label: `提问附图 #${i + 1}`
@@ -888,7 +893,7 @@ export const MentorSidebar: React.FC = () => {
         )}
         </div>
         <ChatJumpDots
-          items={activeRecord.messages
+          items={messages
             .filter((m) => m.role === 'user')
             .map((m) => ({
               id: m.id,
@@ -902,7 +907,7 @@ export const MentorSidebar: React.FC = () => {
       <div className="relative border-t px-3.5 pt-2.5 pb-3" style={{ borderColor: 'var(--border-subtle)' }}>
         <div
           onPointerDown={startInputResize}
-          className="absolute top-0 left-0 right-0 h-1.5 -translate-y-1/2 cursor-row-resize hover:bg-sky-500/35 transition-colors"
+          className="absolute top-0 left-0 right-0 h-1.5 -translate-y-1/2 cursor-row-resize touch-none hover:bg-sky-500/35 transition-colors"
           title="上下拖动调整输入框高度"
         />
 
@@ -1052,4 +1057,4 @@ export const MentorSidebar: React.FC = () => {
       </div>
     </aside>
   )
-}
+})

@@ -544,8 +544,10 @@ function registerIpcHandlers(): void {
     return vault.createRecord(subject || 'circuits', title)
   })
   ipcMain.handle('cwk:save-record', (_e, record: StudyRecord) => vault.saveRecord(record))
-  ipcMain.handle('cwk:save-canvas-state', (_e, id: string, patch: CanvasStatePatch) =>
-    vault.saveCanvasState(id, patch)
+  ipcMain.handle(
+    'cwk:save-canvas-state',
+    (_e, id: string, patch: CanvasStatePatch, options?: { immediateFlush?: boolean }) =>
+      vault.saveCanvasStateAsync(id, patch, options)
   )
   ipcMain.handle(
     'cwk:patch-record',
@@ -874,6 +876,7 @@ app.on('will-quit', () => {
   if (imageViewerWin && !imageViewerWin.isDestroyed()) {
     imageViewerWin.close()
   }
+  vault?.flushAllPendingWritesSync()
   vault?.stopWatcher()
   void mentor?.disconnectAcp()
   logger.info('app', 'CwK_Mentor 退出')

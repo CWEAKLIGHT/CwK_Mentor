@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { startRobustPointerDrag } from '../../utils/pointerDrag'
 import {
   Sparkles,
   X,
@@ -432,17 +433,15 @@ export const ReaderAiFloatingModal: React.FC<ReaderAiFloatingModalProps> = ({
     const sy = e.clientY
     const ox = pos.x
     const oy = pos.y
-    const onMove = (ev: PointerEvent) => {
-      const nx = Math.max(8, Math.min(window.innerWidth - 180, ox + (ev.clientX - sx)))
-      const ny = Math.max(40, Math.min(window.innerHeight - 60, oy + (ev.clientY - sy)))
-      setPos({ x: nx, y: ny })
-    }
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
+    startRobustPointerDrag({
+      pointerId: e.pointerId,
+      captureTarget: e.currentTarget,
+      onMove: (ev) => {
+        const nx = Math.max(8, Math.min(window.innerWidth - 180, ox + (ev.clientX - sx)))
+        const ny = Math.max(40, Math.min(window.innerHeight - 60, oy + (ev.clientY - sy)))
+        setPos({ x: nx, y: ny })
+      }
+    })
   }
 
   const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -453,18 +452,16 @@ export const ReaderAiFloatingModal: React.FC<ReaderAiFloatingModalProps> = ({
     const sy = e.clientY
     const ow = size.w
     const oh = size.h
-    const onMove = (ev: PointerEvent) => {
-      setSize({
-        w: Math.max(360, Math.min(window.innerWidth - pos.x - 12, ow + (ev.clientX - sx))),
-        h: Math.max(300, Math.min(window.innerHeight - pos.y - 12, oh + (ev.clientY - sy)))
-      })
-    }
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
+    startRobustPointerDrag({
+      pointerId: e.pointerId,
+      captureTarget: e.currentTarget,
+      onMove: (ev) => {
+        setSize({
+          w: Math.max(360, Math.min(window.innerWidth - pos.x - 12, ow + (ev.clientX - sx))),
+          h: Math.max(300, Math.min(window.innerHeight - pos.y - 12, oh + (ev.clientY - sy)))
+        })
+      }
+    })
   }
 
   const handleCopy = (id: string, content: string) => {
@@ -501,7 +498,7 @@ export const ReaderAiFloatingModal: React.FC<ReaderAiFloatingModalProps> = ({
       {/* 可拖拽悬浮窗顶栏：新对话 / 历史会话 / 自定义提示词 / 折叠 / 关闭 */}
       <div
         onPointerDown={startDrag}
-        className="h-[42px] px-3 border-b flex items-center justify-between gap-1.5 shrink-0 cursor-move select-none"
+        className="h-[42px] px-3 border-b flex items-center justify-between gap-1.5 shrink-0 cursor-move touch-none select-none"
         style={{
           borderColor: 'var(--border-subtle)',
           backgroundColor: 'var(--bg-surface)'
@@ -1050,7 +1047,7 @@ export const ReaderAiFloatingModal: React.FC<ReaderAiFloatingModalProps> = ({
           {/* 右下角拖拽缩放手柄 */}
           <div
             onPointerDown={startResize}
-            className="absolute right-0 bottom-0 w-3.5 h-3.5 cursor-nwse-resize opacity-40 hover:opacity-90"
+            className="absolute right-0 bottom-0 w-3.5 h-3.5 cursor-nwse-resize touch-none opacity-40 hover:opacity-90"
             title="拖拽调整浮窗大小"
             style={{
               background:

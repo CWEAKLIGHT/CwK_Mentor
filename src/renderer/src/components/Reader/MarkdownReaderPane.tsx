@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { startRobustPointerDrag } from '../../utils/pointerDrag'
 import {
   BookOpen,
   FolderOpen,
@@ -625,15 +626,13 @@ export const MarkdownReaderPane: React.FC = () => {
     e.preventDefault()
     const startX = e.clientX
     const startWidth = width
-    const onMove = (ev: PointerEvent) => {
-      setWidth(startWidth + (ev.clientX - startX))
-    }
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
+    startRobustPointerDrag({
+      pointerId: e.pointerId,
+      captureTarget: e.currentTarget,
+      onMove: (ev) => {
+        setWidth(startWidth + (ev.clientX - startX))
+      }
+    })
   }
 
   const handleDragOver = (e: React.DragEvent) => {
@@ -1552,7 +1551,7 @@ export const MarkdownReaderPane: React.FC = () => {
         {!expanded && (
           <div
             onPointerDown={handleStartResize}
-            className="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:bg-sky-500/35 transition"
+            className="absolute top-0 right-0 w-1.5 h-full cursor-col-resize touch-none hover:bg-sky-500/35 transition"
             title="左右拖拽调整阅读栏宽度"
           />
         )}

@@ -162,6 +162,7 @@ interface AppState {
   addRecordTag(tag: string): void
   removeRecordTag(tag: string): void
   mutateActiveRecord(updater: (rec: StudyRecord) => StudyRecord, immediate?: boolean): void
+  appendStrokeToActiveRecord(stroke: Stroke): void
   flushPendingSave(): Promise<void>
 
   // 画布工具操作
@@ -243,6 +244,9 @@ interface AppState {
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let dirtyRecordId: string | null = null
+let fullCanvasDirty = false
+let pendingAppendStrokes: Stroke[] = []
+let pendingMetaChanged = false
 let latestCanvasViewport = { x: 0, y: 0, scale: 1, width: 960, height: 640 }
 const MAX_ASSET_CACHE = 50
 
@@ -1011,7 +1015,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     const next = { ...updater(cur), updatedAt: Date.now() }
     const metaChanged =
       next.title !== cur.title || next.subject !== cur.subject || next.mastery !== cur.mastery
+    if (dirtyRecordId !== next.id) {
+      pendingAppendStrokes = []
+      pendingMetaChanged = false
+    }
     dirtyRecordId = next.id
+    fullCanvasDirty = true
+    pendingAppendStrokes = []
+    if (metaChanged) pendingMetaChanged = true
     set({ activeRecord: next })
 
     if (saveTimer) clearTimeout(saveTimer)
@@ -1019,9 +1030,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       saveTimer = null
       const latest = get().activeRecord
       if (!latest || latest.id !== next.id) return
+      const shouldRefreshMeta = pendingMetaChanged
       dirtyRecordId = null
-      await window.cwk.saveCanvasState(latest.id, buildCanvasPatch(latest))
-      if (metaChanged) {
+      fullCanvasDirty = false
+      pendingAppendStrokes = []
+      pendingMetaChanged = false
+      await window.cwk.saveCanvasState(
+        latest.id,
+        buildCanvasPatch(latest),
+        immediate ? { immediateFlush: true } : undefined
+      )
+      if (shouldRefreshMeta) {
         const records = await window.cwk.listRecords()
         set({ records })
       }
@@ -1029,8 +1048,61 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (immediate) {
       void doSave()
     } else {
-      saveTimer = setTimeout(() => void doSave(), 450)
+      saveTimer = setTimeout(() => void doSave(), 900)
     }
+  },
+
+  appendStrokeToActiveRecord: (stroke) => {
+    const cur = get().activeRecord
+    if (!cur) return
+    const prevSnap = {
+      strokes: cur.strokes,
+      stamps: cur.stamps,
+      canvasImages: cur.canvasImages,
+      pinnedCards: cur.pinnedCards
+    }
+    const next: StudyRecord = {
+      ...cur,
+      strokes: [...cur.strokes, stroke],
+      updatedAt: Date.now()
+    }
+
+    if (dirtyRecordId !== next.id) {
+      dirtyRecordId = next.id
+      fullCanvasDirty = false
+      pendingAppendStrokes = [stroke]
+      pendingMetaChanged = false
+    } else if (!fullCanvasDirty) {
+      pendingAppendStrokes.push(stroke)
+    }
+
+    set((s) => ({
+      activeRecord: next,
+      undoStack: [...s.undoStack.slice(-39), prevSnap],
+      redoStack: []
+    }))
+
+    if (saveTimer) clearTimeout(saveTimer)
+    saveTimer = setTimeout(() => {
+      saveTimer = null
+      const latest = get().activeRecord
+      if (!latest || dirtyRecordId !== latest.id) return
+      const isFull = fullCanvasDirty
+      const batch = pendingAppendStrokes
+      const shouldRefreshMeta = pendingMetaChanged
+      dirtyRecordId = null
+      fullCanvasDirty = false
+      pendingAppendStrokes = []
+      pendingMetaChanged = false
+
+      const patch = isFull ? buildCanvasPatch(latest) : { appendStrokes: batch }
+      void window.cwk.saveCanvasState(latest.id, patch).then(async () => {
+        if (shouldRefreshMeta) {
+          const records = await window.cwk.listRecords()
+          set({ records })
+        }
+      })
+    }, 1200)
   },
 
   flushPendingSave: async () => {
@@ -1040,8 +1112,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     const latest = get().activeRecord
     if (latest && dirtyRecordId === latest.id) {
+      const isFull = fullCanvasDirty
+      const batch = pendingAppendStrokes
+      const shouldRefreshMeta = pendingMetaChanged
       dirtyRecordId = null
-      await window.cwk.saveCanvasState(latest.id, buildCanvasPatch(latest))
+      fullCanvasDirty = false
+      pendingAppendStrokes = []
+      pendingMetaChanged = false
+
+      const patch = isFull ? buildCanvasPatch(latest) : { appendStrokes: batch }
+      await window.cwk.saveCanvasState(latest.id, patch, { immediateFlush: true })
+      if (shouldRefreshMeta) {
+        const records = await window.cwk.listRecords()
+        set({ records })
+      }
     }
   },
 
@@ -1391,12 +1475,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   updateCanvasImage: (id, patch) => {
+    const immediate = patch.locked !== undefined || patch.caption !== undefined
     get().mutateActiveRecord(
       (r) => ({
         ...r,
         canvasImages: r.canvasImages.map((ci) => (ci.id === id ? { ...ci, ...patch } : ci))
       }),
-      true
+      immediate
     )
   },
 
@@ -1552,7 +1637,6 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     // 确保当前画布改动已正交落盘（绝不覆盖已有消息）
     await get().flushPendingSave()
-    await window.cwk.saveCanvasState(rec.id, buildCanvasPatch(rec))
 
     const imagesToSend: Array<{ dataUrl: string; label: string }> = []
     const seenDataUrls = new Set<string>()
@@ -1713,11 +1797,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (ev.type === 'record_mutated' && ev.mutatedRecordId) {
       void get().refreshRecords()
       if (get().activeRecord?.id === ev.mutatedRecordId) {
-        void window.cwk.getRecord(ev.mutatedRecordId).then((fresh) => {
-          if (fresh && get().activeRecord?.id === fresh.id) {
-            set({ activeRecord: fresh })
-          }
-        })
+        void get()
+          .flushPendingSave()
+          .then(() => window.cwk.getRecord(ev.mutatedRecordId!))
+          .then((fresh) => {
+            if (fresh && get().activeRecord?.id === fresh.id) {
+              set({ activeRecord: fresh })
+            }
+          })
       }
       return
     }
@@ -1743,11 +1830,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       })
       void get().refreshRecords()
       if (get().activeRecord?.id === ev.recordId) {
-        void window.cwk.getRecord(ev.recordId).then((fresh) => {
-          if (fresh && get().activeRecord?.id === fresh.id) {
-            set({ activeRecord: fresh })
-          }
-        })
+        void get()
+          .flushPendingSave()
+          .then(() => window.cwk.getRecord(ev.recordId))
+          .then((fresh) => {
+            if (fresh && get().activeRecord?.id === fresh.id) {
+              set({ activeRecord: fresh })
+            }
+          })
       }
     } else if (ev.type === 'error') {
       set({

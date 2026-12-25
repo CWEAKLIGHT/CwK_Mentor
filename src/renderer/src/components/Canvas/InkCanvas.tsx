@@ -34,6 +34,7 @@ import { isItemInDraftVersion } from '../../../../shared/draftIsolation'
 import { extractMarkdownHeadings } from '../../../../shared/markdownUtils'
 import { getPenMappedAction, resolvePenButtons } from '../../../../shared/penButton'
 import { useAppStore } from '../../store/useAppStore'
+import { startRobustPointerDrag } from '../../utils/pointerDrag'
 import { drawStampSymbol, getStampHitRadius } from './circuitSymbols'
 import { MarkdownMath } from './MarkdownMath'
 import { ProblemDock } from './ProblemDock'
@@ -53,14 +54,79 @@ interface RegionRect {
   h: number
 }
 
-function drawSmoothStroke(
+interface Bounds {
+  minX: number
+  minY: number
+  maxX: number
+  maxY: number
+}
+
+const strokeBoundsCache = new WeakMap<Stroke, Bounds>()
+
+function computeStrokeBounds(stroke: Stroke): Bounds {
+  const pts = stroke.points
+  if (pts.length === 0) return { minX: 0, minY: 0, maxX: 0, maxY: 0 }
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i]
+    if (p.x < minX) minX = p.x
+    if (p.y < minY) minY = p.y
+    if (p.x > maxX) maxX = p.x
+    if (p.y > maxY) maxY = p.y
+  }
+  const pad = Math.max(4, stroke.baseWidth * 2.2)
+  return { minX: minX - pad, minY: minY - pad, maxX: maxX + pad, maxY: maxY + pad }
+}
+
+function getStrokeBounds(stroke: Stroke): Bounds {
+  let cached = strokeBoundsCache.get(stroke)
+  if (!cached) {
+    cached = computeStrokeBounds(stroke)
+    strokeBoundsCache.set(stroke, cached)
+  }
+  return cached
+}
+
+function boundsIntersect(a: Bounds, b: Bounds): boolean {
+  return a.minX <= b.maxX && a.maxX >= b.minX && a.minY <= b.maxY && a.maxY >= b.minY
+}
+
+function roundCoord(v: number): number {
+  return Math.round(v * 100) / 100
+}
+
+function roundPressure(v: number): number {
+  return Math.round(v * 1000) / 1000
+}
+
+// 0.2px 压感线宽量化：视觉完全无损，但可将相邻同宽贝塞尔段合并成单次 stroke()，大幅减少 Canvas 2D 绘制调用
+const WIDTH_QUANT_INV = 5
+
+function calcSegmentLineWidth(baseWidth: number, avgP: number, pressureSens: number): number {
+  const factor = 0.42 + Math.min(1.6, Math.max(0.15, avgP)) * pressureSens * 0.95
+  const raw = Math.max(0.9, baseWidth * factor)
+  return Math.round(raw * WIDTH_QUANT_INV) / WIDTH_QUANT_INV
+}
+
+/**
+ * 绘制笔迹的指定点段区间 [startIdx, endIdx]：
+ * - startIdx === 0 且 endIdx === pts.length - 1 时绘制完整笔迹
+ * - 书写中可传 startIdx = 已绘制点数，仅增量渲染最新到达的点段（O(新增点数)）
+ */
+function drawStrokeSegmentRange(
   ctx: CanvasRenderingContext2D,
   stroke: Stroke,
+  startIdx: number,
+  endIdx: number,
   pressureSens: number,
   colorOverride?: string
 ): void {
   const pts = stroke.points
-  if (pts.length === 0) return
+  if (pts.length === 0 || endIdx < 0) return
+  const clampedEnd = Math.min(endIdx, pts.length - 1)
 
   ctx.save()
   ctx.lineCap = 'round'
@@ -82,33 +148,65 @@ function drawSmoothStroke(
   }
 
   if (pts.length === 1) {
-    const r = Math.max(0.8, (stroke.baseWidth * (0.5 + pts[0].pressure * pressureSens)) / 2)
-    ctx.beginPath()
-    ctx.arc(pts[0].x, pts[0].y, r, 0, Math.PI * 2)
-    ctx.fill()
+    if (startIdx <= 0) {
+      const r = Math.max(0.8, (stroke.baseWidth * (0.5 + pts[0].pressure * pressureSens)) / 2)
+      ctx.beginPath()
+      ctx.arc(pts[0].x, pts[0].y, r, 0, Math.PI * 2)
+      ctx.fill()
+    }
     ctx.restore()
     return
   }
 
-  // 分段二次贝塞尔 + 真压感动态线宽
-  for (let i = 1; i < pts.length; i++) {
+  const from = Math.max(1, startIdx)
+  if (from > clampedEnd) {
+    ctx.restore()
+    return
+  }
+
+  // 分段二次贝塞尔 + 真压感动态线宽（相邻同宽段自动合批）
+  let activeWidth = -1
+  let hasOpenPath = false
+
+  for (let i = from; i <= clampedEnd; i++) {
     const p0 = pts[i - 1]
     const p1 = pts[i]
-    const prevMidX = i === 1 ? p0.x : (pts[i - 2].x + p0.x) / 2
-    const prevMidY = i === 1 ? p0.y : (pts[i - 2].y + p0.y) / 2
-    const curMidX = (p0.x + p1.x) / 2
-    const curMidY = (p0.y + p1.y) / 2
+    const prevMidX = i === 1 ? p0.x : (pts[i - 2].x + p0.x) * 0.5
+    const prevMidY = i === 1 ? p0.y : (pts[i - 2].y + p0.y) * 0.5
+    const curMidX = (p0.x + p1.x) * 0.5
+    const curMidY = (p0.y + p1.y) * 0.5
 
-    const avgP = (p0.pressure + p1.pressure) / 2
-    const factor = 0.42 + Math.min(1.6, Math.max(0.15, avgP)) * pressureSens * 0.95
-    ctx.lineWidth = Math.max(0.9, stroke.baseWidth * factor)
+    const avgP = (p0.pressure + p1.pressure) * 0.5
+    const lw = calcSegmentLineWidth(stroke.baseWidth, avgP, pressureSens)
 
-    ctx.beginPath()
-    ctx.moveTo(prevMidX, prevMidY)
-    ctx.quadraticCurveTo(p0.x, p0.y, curMidX, curMidY)
+    if (lw !== activeWidth) {
+      if (hasOpenPath) {
+        ctx.stroke()
+      }
+      ctx.lineWidth = lw
+      ctx.beginPath()
+      ctx.moveTo(prevMidX, prevMidY)
+      ctx.quadraticCurveTo(p0.x, p0.y, curMidX, curMidY)
+      activeWidth = lw
+      hasOpenPath = true
+    } else {
+      ctx.quadraticCurveTo(p0.x, p0.y, curMidX, curMidY)
+    }
+  }
+
+  if (hasOpenPath) {
     ctx.stroke()
   }
   ctx.restore()
+}
+
+function drawSmoothStroke(
+  ctx: CanvasRenderingContext2D,
+  stroke: Stroke,
+  pressureSens: number,
+  colorOverride?: string
+): void {
+  drawStrokeSegmentRange(ctx, stroke, 0, stroke.points.length - 1, pressureSens, colorOverride)
 }
 
 function pointToSegmentDistSq(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
@@ -132,8 +230,8 @@ export const InkCanvas: React.FC = () => {
   const penWidth = useAppStore((s) => s.penWidth)
   const showAnnotations = useAppStore((s) => s.showAnnotations)
   const pendingStamp = useAppStore((s) => s.pendingStamp)
-  const undoStack = useAppStore((s) => s.undoStack)
-  const redoStack = useAppStore((s) => s.redoStack)
+  const canUndo = useAppStore((s) => s.undoStack.length > 0)
+  const canRedo = useAppStore((s) => s.redoStack.length > 0)
 
   const setTool = useAppStore((s) => s.setTool)
   const setPenColor = useAppStore((s) => s.setPenColor)
@@ -149,6 +247,7 @@ export const InkCanvas: React.FC = () => {
   const undo = useAppStore((s) => s.undo)
   const redo = useAppStore((s) => s.redo)
   const mutateActiveRecord = useAppStore((s) => s.mutateActiveRecord)
+  const appendStrokeToActiveRecord = useAppStore((s) => s.appendStrokeToActiveRecord)
   const setActiveModal = useAppStore((s) => s.setActiveModal)
   const createNewDraftVersion = useAppStore((s) => s.createNewDraftVersion)
   const switchDraftVersion = useAppStore((s) => s.switchDraftVersion)
@@ -166,15 +265,42 @@ export const InkCanvas: React.FC = () => {
   const setCanvasViewport = useAppStore((s) => s.setCanvasViewport)
 
   const containerRef = useRef<HTMLDivElement>(null)
+  // 顶层透明动态画布（仅绘制当前活跃笔画 / 印章预览 / 选区框，绝不全屏拷贝静态层）
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const staticCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  // 底层静态画布（挂载于 DOM，承载底纹 / 贴图 / 已落盘历史笔迹；抬笔时 O(1) 增量烤入）
+  const staticCanvasRef = useRef<HTMLCanvasElement>(null)
+  const canvasRectRef = useRef<DOMRect | null>(null)
   const rafIdRef = useRef<number | null>(null)
   const cursorDotRef = useRef<HTMLDivElement>(null)
+  const cursorVisibleRef = useRef(false)
   const imageElementsRef = useRef<Map<string, HTMLImageElement>>(new Map())
+  const activeStrokeDrawnPtsRef = useRef(0)
+  const pendingIncrementalStrokeRef = useRef<Stroke | null>(null)
+  const staticSyncRef = useRef<{
+    recordId: string
+    draftVer: number
+    strokes: Stroke[]
+    stamps: CanvasStamp[]
+    canvasImages: CanvasImageItem[]
+    grid: string
+    pressureSens: number
+    viewport: Viewport
+    showAnnotations: boolean
+    isInkTheme: boolean
+    selectedImageId: string | null
+    width: number
+    height: number
+    dpr: number
+  } | null>(null)
+  const presentFrameRef = useRef<() => void>(() => {})
+  const [imageLoadTick, setImageLoadTick] = useState(0)
 
   const [viewport, setViewport] = useState<Viewport>({ x: 0, y: 0, scale: 1 })
   useEffect(() => {
     const syncViewport = () => {
+      if (canvasRef.current) {
+        canvasRectRef.current = canvasRef.current.getBoundingClientRect()
+      }
       setCanvasViewport({
         x: viewport.x,
         y: viewport.y,
@@ -255,9 +381,16 @@ export const InkCanvas: React.FC = () => {
 
   const isInkTheme = settings.canvas.theme === 'ink'
 
-  const screenToWorld = useCallback(
-    (clientX: number, clientY: number) => {
-      const rect = canvasRef.current?.getBoundingClientRect()
+  const refreshCanvasRect = useCallback((): DOMRect | null => {
+    const el = canvasRef.current
+    if (!el) return null
+    const rect = el.getBoundingClientRect()
+    canvasRectRef.current = rect
+    return rect
+  }, [])
+
+  const screenToWorldWithRect = useCallback(
+    (clientX: number, clientY: number, rect: DOMRect | null) => {
       if (!rect) return { x: 0, y: 0 }
       return {
         x: (clientX - rect.left - viewport.x) / viewport.scale,
@@ -269,7 +402,7 @@ export const InkCanvas: React.FC = () => {
 
   const resolveDropWorld = useCallback(
     (clientX: number, clientY: number) => {
-      const rect = canvasRef.current?.getBoundingClientRect()
+      const rect = refreshCanvasRect()
       if (!rect) return { x: 0, y: 0, inside: false }
       const inside =
         clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom
@@ -279,36 +412,90 @@ export const InkCanvas: React.FC = () => {
         inside
       }
     },
-    [viewport]
+    [viewport, refreshCanvasRect]
   )
 
-  // 1) 渲染动态叠加层（从离屏静态缓存拷贝 + 仅增量画当前笔/印章预览/选区框）
+  const clearOverlayCanvas = useCallback(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.save()
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
+    ctx.restore()
+    activeStrokeDrawnPtsRef.current = 0
+  }, [])
+
+  // 1) 渲染顶层透明动态叠加层：
+  //    - 底层 staticCanvas 直接显示在 DOM，书写期间零全屏拷贝
+  //    - 普通压感自由书写时仅增量画新增点段（O(新增点数)），彻底消灭每帧重绘整笔
   const presentFrame = useCallback(() => {
     rafIdRef.current = null
     const canvas = canvasRef.current
-    const staticCanvas = staticCanvasRef.current
-    if (!canvas || !staticCanvas) return
+    if (!canvas) return
 
     const dpr = window.devicePixelRatio || 1
     const ctx = canvas.getContext('2d')
     if (!ctx) return
 
+    const activeStroke = activeStrokeRef.current
+    const hasStampPreview = Boolean(tool === 'stamp' && pendingStamp && hoverWorld)
+    const hasSelectedStamp = Boolean(selectedStampId)
+    const hasSelectedRegion = Boolean(selectedRegion && selectedRegion.w > 4 && selectedRegion.h > 4)
+    const hasOverlayExtras = hasStampPreview || hasSelectedStamp || hasSelectedRegion
+
+    // 增量热路径：仅把本帧新采集的 1~N 个点段画到顶层透明画布，不清屏、不重画历史点
+    if (
+      activeStroke &&
+      !activeStroke.isStraight &&
+      activeStroke.opacity >= 0.99 &&
+      !hasOverlayExtras &&
+      activeStrokeDrawnPtsRef.current > 0
+    ) {
+      const totalPts = activeStroke.points.length
+      if (totalPts > activeStrokeDrawnPtsRef.current) {
+        ctx.save()
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        ctx.translate(viewport.x, viewport.y)
+        ctx.scale(viewport.scale, viewport.scale)
+        drawStrokeSegmentRange(
+          ctx,
+          activeStroke,
+          activeStrokeDrawnPtsRef.current,
+          totalPts - 1,
+          settings.canvas.pressureSensitivity
+        )
+        ctx.restore()
+        activeStrokeDrawnPtsRef.current = totalPts
+      }
+      return
+    }
+
+    // 常规全清顶层路径（落笔首帧 / 直线预览 / 选区框 / 图元预览 / 清空动态层）
     ctx.save()
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.clearRect(0, 0, canvas.width, canvas.height)
-    ctx.drawImage(staticCanvas, 0, 0)
+
+    if (!activeStroke && !hasOverlayExtras) {
+      activeStrokeDrawnPtsRef.current = 0
+      ctx.restore()
+      return
+    }
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.translate(viewport.x, viewport.y)
     ctx.scale(viewport.scale, viewport.scale)
 
-    // 仅重绘当前正在书写的这一笔（O(1) 复杂度）
-    if (activeStrokeRef.current) {
-      drawSmoothStroke(ctx, activeStrokeRef.current, settings.canvas.pressureSensitivity)
+    if (activeStroke) {
+      drawSmoothStroke(ctx, activeStroke, settings.canvas.pressureSensitivity)
+      activeStrokeDrawnPtsRef.current = activeStroke.points.length
+    } else {
+      activeStrokeDrawnPtsRef.current = 0
     }
 
     // 电路/数学/AI 定制图元落位实时预览
-    if (tool === 'stamp' && pendingStamp && hoverWorld) {
+    if (hasStampPreview && pendingStamp && hoverWorld) {
       ctx.save()
       ctx.globalAlpha = 0.6
       ctx.translate(hoverWorld.x, hoverWorld.y)
@@ -324,8 +511,9 @@ export const InkCanvas: React.FC = () => {
     }
 
     // 选中图元的高亮编辑框
-    if (selectedStampId && activeRecord) {
-      const sel = activeRecord.stamps.find((st) => st.id === selectedStampId)
+    if (hasSelectedStamp && selectedStampId) {
+      const rec = useAppStore.getState().activeRecord
+      const sel = rec?.stamps.find((st) => st.id === selectedStampId)
       if (sel) {
         const r = getStampHitRadius(sel.kind, sel.scale)
         ctx.save()
@@ -340,7 +528,7 @@ export const InkCanvas: React.FC = () => {
     }
 
     // 局部框选区域
-    if (selectedRegion && selectedRegion.w > 4 && selectedRegion.h > 4) {
+    if (hasSelectedRegion && selectedRegion) {
       ctx.save()
       ctx.fillStyle = 'rgba(14, 165, 233, 0.08)'
       ctx.strokeStyle = '#0284c7'
@@ -352,154 +540,262 @@ export const InkCanvas: React.FC = () => {
     }
 
     ctx.restore()
-  }, [viewport, settings.canvas.pressureSensitivity, tool, pendingStamp, hoverWorld, selectedRegion, selectedStampId, activeRecord])
+  }, [viewport, settings.canvas.pressureSensitivity, tool, pendingStamp, hoverWorld, selectedRegion, selectedStampId])
+
+  presentFrameRef.current = presentFrame
 
   const schedulePresent = useCallback(() => {
     if (rafIdRef.current !== null) return
-    rafIdRef.current = requestAnimationFrame(presentFrame)
-  }, [presentFrame])
+    rafIdRef.current = requestAnimationFrame(() => presentFrameRef.current())
+  }, [])
 
-  // 2) 重建离屏静态缓存（仅在底纹/视角/落笔完成/擦除/撤销时触发）
-  const rebuildStaticLayer = useCallback(() => {
-    const canvas = canvasRef.current
-    const container = containerRef.current
-    if (!canvas || !container || !activeRecord) return
+  // 2) 重建底层静态画布（带视口包围盒裁剪；普通落笔抬笔走 O(1) 增量烤入，完全跳过此函数）
+  const rebuildStaticLayer = useCallback(
+    (forceFull = false) => {
+      const canvas = canvasRef.current
+      const staticCanvas = staticCanvasRef.current
+      const container = containerRef.current
+      if (!canvas || !staticCanvas || !container || !activeRecord) return
 
-    const dpr = window.devicePixelRatio || 1
-    const w = container.clientWidth
-    const h = container.clientHeight
-    const targetW = Math.max(1, Math.round(w * dpr))
-    const targetH = Math.max(1, Math.round(h * dpr))
+      const dpr = window.devicePixelRatio || 1
+      const w = container.clientWidth
+      const h = container.clientHeight
+      const targetW = Math.max(1, Math.round(w * dpr))
+      const targetH = Math.max(1, Math.round(h * dpr))
 
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW
-      canvas.height = targetH
-    }
-    if (!staticCanvasRef.current) {
-      staticCanvasRef.current = document.createElement('canvas')
-    }
-    const staticCanvas = staticCanvasRef.current
-    if (staticCanvas.width !== targetW || staticCanvas.height !== targetH) {
-      staticCanvas.width = targetW
-      staticCanvas.height = targetH
-    }
+      const sizeChanged =
+        canvas.width !== targetW ||
+        canvas.height !== targetH ||
+        staticCanvas.width !== targetW ||
+        staticCanvas.height !== targetH
 
-    const ctx = staticCanvas.getContext('2d')
-    if (!ctx) return
+      const prevSync = staticSyncRef.current
+      const pendingStroke = pendingIncrementalStrokeRef.current
 
-    ctx.save()
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.clearRect(0, 0, w, h)
+      // 命中抬笔增量烤入快速通道：除 strokes 末尾恰好新增这一笔外，其余静态依赖均未变 → 直接跳过全量重绘！
+      if (
+        !forceFull &&
+        !sizeChanged &&
+        pendingStroke &&
+        prevSync &&
+        prevSync.recordId === activeRecord.id &&
+        prevSync.draftVer === activeRecord.activeDraftVersion &&
+        prevSync.stamps === activeRecord.stamps &&
+        prevSync.canvasImages === activeRecord.canvasImages &&
+        prevSync.grid === settings.canvas.grid &&
+        prevSync.pressureSens === settings.canvas.pressureSensitivity &&
+        prevSync.viewport === viewport &&
+        prevSync.showAnnotations === showAnnotations &&
+        prevSync.isInkTheme === isInkTheme &&
+        prevSync.selectedImageId === selectedImageId &&
+        prevSync.width === targetW &&
+        prevSync.height === targetH &&
+        prevSync.dpr === dpr &&
+        activeRecord.strokes.length === prevSync.strokes.length + 1 &&
+        activeRecord.strokes[activeRecord.strokes.length - 1] === pendingStroke
+      ) {
+        prevSync.strokes = activeRecord.strokes
+        pendingIncrementalStrokeRef.current = null
+        return
+      }
+      pendingIncrementalStrokeRef.current = null
 
-    // 底纹（点阵 / 坐标网格 / 纯白）
-    const grid = settings.canvas.grid
-    if (grid !== 'blank') {
-      const spacing = 28 * viewport.scale
-      if (spacing >= 8) {
-        const offsetX = ((viewport.x % spacing) + spacing) % spacing
-        const offsetY = ((viewport.y % spacing) + spacing) % spacing
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW
+        canvas.height = targetH
+        activeStrokeDrawnPtsRef.current = 0
+      }
+      if (staticCanvas.width !== targetW || staticCanvas.height !== targetH) {
+        staticCanvas.width = targetW
+        staticCanvas.height = targetH
+      }
 
-        if (grid === 'dot') {
-          ctx.fillStyle = isInkTheme ? 'rgba(148,163,184,0.22)' : 'rgba(100,116,139,0.25)'
-          for (let x = offsetX; x < w; x += spacing) {
-            for (let y = offsetY; y < h; y += spacing) {
-              ctx.fillRect(x - 0.8, y - 0.8, 1.6, 1.6)
+      const ctx = staticCanvas.getContext('2d')
+      if (!ctx) return
+
+      ctx.save()
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      ctx.clearRect(0, 0, w, h)
+
+      // 底纹（点阵 / 坐标网格 / 纯白）
+      const grid = settings.canvas.grid
+      if (grid !== 'blank') {
+        const spacing = 28 * viewport.scale
+        if (spacing >= 8) {
+          const offsetX = ((viewport.x % spacing) + spacing) % spacing
+          const offsetY = ((viewport.y % spacing) + spacing) % spacing
+
+          if (grid === 'dot') {
+            ctx.fillStyle = isInkTheme ? 'rgba(148,163,184,0.22)' : 'rgba(100,116,139,0.25)'
+            for (let x = offsetX; x < w; x += spacing) {
+              for (let y = offsetY; y < h; y += spacing) {
+                ctx.fillRect(x - 0.8, y - 0.8, 1.6, 1.6)
+              }
             }
-          }
-        } else if (grid === 'coord') {
-          ctx.strokeStyle = isInkTheme ? 'rgba(148,163,184,0.12)' : 'rgba(100,116,139,0.13)'
-          ctx.lineWidth = 1
-          ctx.beginPath()
-          for (let x = offsetX; x < w; x += spacing) {
-            ctx.moveTo(x, 0)
-            ctx.lineTo(x, h)
-          }
-          for (let y = offsetY; y < h; y += spacing) {
-            ctx.moveTo(0, y)
-            ctx.lineTo(w, y)
-          }
-          ctx.stroke()
+          } else if (grid === 'coord') {
+            ctx.strokeStyle = isInkTheme ? 'rgba(148,163,184,0.12)' : 'rgba(100,116,139,0.13)'
+            ctx.lineWidth = 1
+            ctx.beginPath()
+            for (let x = offsetX; x < w; x += spacing) {
+              ctx.moveTo(x, 0)
+              ctx.lineTo(x, h)
+            }
+            for (let y = offsetY; y < h; y += spacing) {
+              ctx.moveTo(0, y)
+              ctx.lineTo(w, y)
+            }
+            ctx.stroke()
 
-          ctx.strokeStyle = isInkTheme ? 'rgba(148,163,184,0.3)' : 'rgba(100,116,139,0.32)'
-          ctx.lineWidth = 1.3
-          ctx.beginPath()
-          const axisX = viewport.x + w * 0.42 * viewport.scale
-          const axisY = viewport.y + h * 0.5 * viewport.scale
-          ctx.moveTo(axisX, 0)
-          ctx.lineTo(axisX, h)
-          ctx.moveTo(0, axisY)
-          ctx.lineTo(w, axisY)
-          ctx.stroke()
+            ctx.strokeStyle = isInkTheme ? 'rgba(148,163,184,0.3)' : 'rgba(100,116,139,0.32)'
+            ctx.lineWidth = 1.3
+            ctx.beginPath()
+            const axisX = viewport.x + w * 0.42 * viewport.scale
+            const axisY = viewport.y + h * 0.5 * viewport.scale
+            ctx.moveTo(axisX, 0)
+            ctx.lineTo(axisX, h)
+            ctx.moveTo(0, axisY)
+            ctx.lineTo(w, axisY)
+            ctx.stroke()
+          }
         }
       }
-    }
 
-    ctx.translate(viewport.x, viewport.y)
-    ctx.scale(viewport.scale, viewport.scale)
+      ctx.translate(viewport.x, viewport.y)
+      ctx.scale(viewport.scale, viewport.scale)
 
-    const activeVer = activeRecord.activeDraftVersion
+      // 计算当前视口对应的世界坐标裁剪框，视口外笔迹/贴图/图元直接跳过
+      const margin = 32 / Math.max(0.25, viewport.scale)
+      const viewBounds: Bounds = {
+        minX: (0 - viewport.x) / viewport.scale - margin,
+        minY: (0 - viewport.y) / viewport.scale - margin,
+        maxX: (w - viewport.x) / viewport.scale + margin,
+        maxY: (h - viewport.y) / viewport.scale + margin
+      }
 
-    for (const ci of activeRecord.canvasImages) {
-      if (!isItemInDraftVersion(ci, activeVer)) continue
-      const img = imageElementsRef.current.get(ci.assetName)
-      if (img) {
-        ctx.drawImage(img, ci.x, ci.y, ci.width, ci.height)
-        // 锁定状态完全隐藏边框与虚线，方便在图上专注圈画
-        if (!ci.locked) {
-          const isSel = ci.id === selectedImageId
-          ctx.strokeStyle = isSel
-            ? '#0ea5e9'
-            : isInkTheme
-              ? 'rgba(255,255,255,0.18)'
-              : 'rgba(15,23,42,0.18)'
-          ctx.lineWidth = (isSel ? 2 : 1) / viewport.scale
-          if (isSel) ctx.setLineDash([6 / viewport.scale, 4 / viewport.scale])
-          ctx.strokeRect(ci.x, ci.y, ci.width, ci.height)
-          if (isSel) ctx.setLineDash([])
+      const activeVer = activeRecord.activeDraftVersion
+
+      for (const ci of activeRecord.canvasImages) {
+        if (!isItemInDraftVersion(ci, activeVer)) continue
+        const imgBounds: Bounds = {
+          minX: ci.x,
+          minY: ci.y,
+          maxX: ci.x + ci.width,
+          maxY: ci.y + ci.height
+        }
+        if (!boundsIntersect(imgBounds, viewBounds)) continue
+        const img = imageElementsRef.current.get(ci.assetName)
+        if (img) {
+          ctx.drawImage(img, ci.x, ci.y, ci.width, ci.height)
+          // 锁定状态完全隐藏边框与虚线，方便在图上专注圈画
+          if (!ci.locked) {
+            const isSel = ci.id === selectedImageId
+            ctx.strokeStyle = isSel
+              ? '#0ea5e9'
+              : isInkTheme
+                ? 'rgba(255,255,255,0.18)'
+                : 'rgba(15,23,42,0.18)'
+            ctx.lineWidth = (isSel ? 2 : 1) / viewport.scale
+            if (isSel) ctx.setLineDash([6 / viewport.scale, 4 / viewport.scale])
+            ctx.strokeRect(ci.x, ci.y, ci.width, ci.height)
+            if (isSel) ctx.setLineDash([])
+          }
         }
       }
-    }
 
-    const pressureSens = settings.canvas.pressureSensitivity
-    const stampColor = isInkTheme ? '#e2e8f0' : '#0f172a'
+      const pressureSens = settings.canvas.pressureSensitivity
+      const stampColor = isInkTheme ? '#e2e8f0' : '#0f172a'
 
-    for (const s of activeRecord.strokes) {
-      if (s.layer === 'draft' && s.draftVersion === activeVer) {
-        drawSmoothStroke(ctx, s, pressureSens)
-      }
-    }
-    for (const st of activeRecord.stamps) {
-      if (st.layer === 'draft' && st.draftVersion === activeVer) {
-        ctx.save()
-        ctx.translate(st.x, st.y)
-        ctx.rotate((st.rotation * Math.PI) / 180)
-        ctx.scale(st.scale, st.scale)
-        drawStampSymbol(ctx, st, stampColor, () => rebuildStaticLayer())
-        ctx.restore()
-      }
-    }
-
-    if (showAnnotations) {
       for (const s of activeRecord.strokes) {
-        if (s.layer === 'annotation') {
+        if (s.layer === 'draft' && s.draftVersion === activeVer) {
+          if (!boundsIntersect(getStrokeBounds(s), viewBounds)) continue
           drawSmoothStroke(ctx, s, pressureSens)
         }
       }
       for (const st of activeRecord.stamps) {
-        if (st.layer === 'annotation') {
+        if (st.layer === 'draft' && st.draftVersion === activeVer) {
+          const r = getStampHitRadius(st.kind, st.scale)
+          if (
+            !boundsIntersect(
+              { minX: st.x - r, minY: st.y - r, maxX: st.x + r, maxY: st.y + r },
+              viewBounds
+            )
+          ) {
+            continue
+          }
           ctx.save()
           ctx.translate(st.x, st.y)
           ctx.rotate((st.rotation * Math.PI) / 180)
           ctx.scale(st.scale, st.scale)
-          drawStampSymbol(ctx, st, '#dc2626', () => rebuildStaticLayer())
+          drawStampSymbol(ctx, st, stampColor, () => setImageLoadTick((n) => n + 1))
           ctx.restore()
         }
       }
-    }
 
-    ctx.restore()
-    presentFrame()
-  }, [activeRecord, settings.canvas.grid, settings.canvas.pressureSensitivity, viewport, showAnnotations, isInkTheme, selectedImageId, presentFrame])
+      if (showAnnotations) {
+        for (const s of activeRecord.strokes) {
+          if (s.layer === 'annotation') {
+            if (!boundsIntersect(getStrokeBounds(s), viewBounds)) continue
+            drawSmoothStroke(ctx, s, pressureSens)
+          }
+        }
+        for (const st of activeRecord.stamps) {
+          if (st.layer === 'annotation') {
+            const r = getStampHitRadius(st.kind, st.scale)
+            if (
+              !boundsIntersect(
+                { minX: st.x - r, minY: st.y - r, maxX: st.x + r, maxY: st.y + r },
+                viewBounds
+              )
+            ) {
+              continue
+            }
+            ctx.save()
+            ctx.translate(st.x, st.y)
+            ctx.rotate((st.rotation * Math.PI) / 180)
+            ctx.scale(st.scale, st.scale)
+            drawStampSymbol(ctx, st, '#dc2626', () => setImageLoadTick((n) => n + 1))
+            ctx.restore()
+          }
+        }
+      }
+
+      ctx.restore()
+
+      staticSyncRef.current = {
+        recordId: activeRecord.id,
+        draftVer: activeVer,
+        strokes: activeRecord.strokes,
+        stamps: activeRecord.stamps,
+        canvasImages: activeRecord.canvasImages,
+        grid: settings.canvas.grid,
+        pressureSens,
+        viewport,
+        showAnnotations,
+        isInkTheme,
+        selectedImageId,
+        width: targetW,
+        height: targetH,
+        dpr
+      }
+
+      if (sizeChanged) {
+        presentFrameRef.current()
+      }
+    },
+    [
+      activeRecord?.id,
+      activeRecord?.activeDraftVersion,
+      activeRecord?.strokes,
+      activeRecord?.stamps,
+      activeRecord?.canvasImages,
+      settings.canvas.grid,
+      settings.canvas.pressureSensitivity,
+      viewport,
+      showAnnotations,
+      isInkTheme,
+      selectedImageId
+    ]
+  )
 
   // 预加载画布贴图
   useEffect(() => {
@@ -511,28 +807,38 @@ export const InkCanvas: React.FC = () => {
         img.src = src
         img.onload = () => {
           imageElementsRef.current.set(ci.assetName, img)
-          rebuildStaticLayer()
+          setImageLoadTick((n) => n + 1)
         }
       }
     }
-  }, [activeRecord?.canvasImages, assetCache, rebuildStaticLayer])
+  }, [activeRecord?.canvasImages, assetCache])
 
   useEffect(() => {
-    rebuildStaticLayer()
+    rebuildStaticLayer(false)
   }, [rebuildStaticLayer])
 
   useEffect(() => {
+    if (imageLoadTick > 0) {
+      rebuildStaticLayer(true)
+    }
+  }, [imageLoadTick, rebuildStaticLayer])
+
+  useEffect(() => {
+    activeStrokeDrawnPtsRef.current = 0
     presentFrame()
   }, [presentFrame])
 
   useEffect(() => {
-    const onResize = () => rebuildStaticLayer()
+    const onResize = () => {
+      refreshCanvasRect()
+      rebuildStaticLayer(true)
+    }
     window.addEventListener('resize', onResize)
     return () => {
       window.removeEventListener('resize', onResize)
       if (rafIdRef.current !== null) cancelAnimationFrame(rafIdRef.current)
     }
-  }, [rebuildStaticLayer])
+  }, [rebuildStaticLayer, refreshCanvasRect])
 
   // 原生 non-passive wheel 监听：彻底修复 Ctrl+滚轮缩放画布被 Chromium 整页缩放劫持的问题
   useEffect(() => {
@@ -579,10 +885,13 @@ export const InkCanvas: React.FC = () => {
       } else if ((e.key === 'r' || e.key === 'R') && pendingStamp) {
         e.preventDefault()
         rotatePendingStamp()
-      } else if ((e.key === 'r' || e.key === 'R') && selectedStampId && activeRecord) {
-        e.preventDefault()
-        const sel = activeRecord.stamps.find((st) => st.id === selectedStampId)
-        if (sel) updateCanvasStamp(sel.id, { rotation: (sel.rotation + 90) % 360 })
+      } else if ((e.key === 'r' || e.key === 'R') && selectedStampId) {
+        const rec = useAppStore.getState().activeRecord
+        if (rec) {
+          e.preventDefault()
+          const sel = rec.stamps.find((st) => st.id === selectedStampId)
+          if (sel) updateCanvasStamp(sel.id, { rotation: (sel.rotation + 90) % 360 })
+        }
       } else if ((e.key === ']' || e.key === '+' || e.key === '=') && pendingStamp) {
         e.preventDefault()
         scalePendingStamp(0.15)
@@ -593,9 +902,10 @@ export const InkCanvas: React.FC = () => {
         e.preventDefault()
         deleteCanvasStamp(selectedStampId)
         setSelectedStampId(null)
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedImageId && activeRecord) {
-        const selImg = activeRecord.canvasImages.find(
-          (ci) => ci.id === selectedImageId && isItemInDraftVersion(ci, activeRecord.activeDraftVersion)
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedImageId) {
+        const rec = useAppStore.getState().activeRecord
+        const selImg = rec?.canvasImages.find(
+          (ci) => ci.id === selectedImageId && isItemInDraftVersion(ci, rec.activeDraftVersion)
         )
         if (selImg && !selImg.locked) {
           e.preventDefault()
@@ -633,7 +943,6 @@ export const InkCanvas: React.FC = () => {
     scalePendingStamp,
     selectedStampId,
     selectedImageId,
-    activeRecord,
     updateCanvasStamp,
     deleteCanvasStamp,
     removeCanvasImage,
@@ -649,15 +958,16 @@ export const InkCanvas: React.FC = () => {
   // 渲染高清高对比白底 PNG（整页笔迹外接框 或 指定局部框选区），供 AI 视觉模型精准识别手写细节
   const exportHighContrastSnapshot = useCallback(
     async (region?: RegionRect): Promise<string | null> => {
-      if (!activeRecord) return null
-      const activeVer = activeRecord.activeDraftVersion
-      const visibleStrokes = activeRecord.strokes.filter(
+      const rec = useAppStore.getState().activeRecord
+      if (!rec) return null
+      const activeVer = rec.activeDraftVersion
+      const visibleStrokes = rec.strokes.filter(
         (s) => (s.layer === 'draft' && s.draftVersion === activeVer) || (showAnnotations && s.layer === 'annotation')
       )
-      const visibleStamps = activeRecord.stamps.filter(
+      const visibleStamps = rec.stamps.filter(
         (st) => (st.layer === 'draft' && st.draftVersion === activeVer) || (showAnnotations && st.layer === 'annotation')
       )
-      const visibleCanvasImages = activeRecord.canvasImages.filter((ci) => isItemInDraftVersion(ci, activeVer))
+      const visibleCanvasImages = rec.canvasImages.filter((ci) => isItemInDraftVersion(ci, activeVer))
 
       if (!region && visibleStrokes.length === 0 && visibleStamps.length === 0 && visibleCanvasImages.length === 0) {
         return null
@@ -742,7 +1052,7 @@ export const InkCanvas: React.FC = () => {
 
       return out.toDataURL('image/png')
     },
-    [activeRecord, showAnnotations, settings.canvas.pressureSensitivity]
+    [showAnnotations, settings.canvas.pressureSensitivity]
   )
 
   useEffect(() => {
@@ -750,18 +1060,26 @@ export const InkCanvas: React.FC = () => {
     return () => registerCanvasSnapshotFn(null)
   }, [exportHighContrastSnapshot, registerCanvasSnapshotFn])
 
-  // 整笔橡皮擦命中检测
+  // 整笔橡皮擦命中检测（先做 AABB 包围盒 O(1) 粗筛，再精算线段距离）
   const eraseAtWorld = useCallback(
     (wx: number, wy: number) => {
       const rec = useAppStore.getState().activeRecord
       if (!rec) return
-      const radiusSq = (14 / viewport.scale) ** 2
+      const radius = 14 / viewport.scale
+      const radiusSq = radius * radius
+      const hitBox: Bounds = {
+        minX: wx - radius,
+        minY: wy - radius,
+        maxX: wx + radius,
+        maxY: wy + radius
+      }
       const activeVer = rec.activeDraftVersion
 
       const hitStrokeIds = new Set<string>()
       for (const s of rec.strokes) {
         if (s.layer === 'draft' && s.draftVersion !== activeVer) continue
         if (s.layer === 'annotation' && !showAnnotations) continue
+        if (!boundsIntersect(getStrokeBounds(s), hitBox)) continue
         const pts = s.points
         if (pts.length === 1) {
           const dx = wx - pts[0].x
@@ -840,7 +1158,9 @@ export const InkCanvas: React.FC = () => {
     e.currentTarget.setPointerCapture(e.pointerId)
     if (penPopoverOpen) setPenPopoverOpen(false)
 
-    const world = screenToWorld(e.clientX, e.clientY)
+    // 落笔时刷新一次 rect 缓存，整个拖拽/书写期间零 getBoundingClientRect 调用
+    const rect = refreshCanvasRect()
+    const world = screenToWorldWithRect(e.clientX, e.clientY, rect)
 
     // 1. 预设/AI 定制图元落位（落位后自动选中，方便顺手微调位置/大小/旋转）
     if (tool === 'stamp' && pendingStamp && e.button === 0) {
@@ -960,8 +1280,14 @@ export const InkCanvas: React.FC = () => {
       if (selectedStampId) setSelectedStampId(null)
       if (selectedImageId) setSelectedImageId(null)
       const isRed = tempRedPen || tool === 'red_pen'
-      const pressure = e.pointerType === 'pen' ? Math.max(0.1, e.pressure || 0.5) : 0.5
-      const firstPt: StrokePoint = { x: world.x, y: world.y, pressure, t: Date.now() }
+      const pressure = roundPressure(e.pointerType === 'pen' ? Math.max(0.1, e.pressure || 0.5) : 0.5)
+      const firstPt: StrokePoint = {
+        x: roundCoord(world.x),
+        y: roundCoord(world.y),
+        pressure,
+        t: Date.now()
+      }
+      activeStrokeDrawnPtsRef.current = 0
       activeStrokeRef.current = {
         id: `stk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
         layer: isRed ? 'annotation' : 'draft',
@@ -977,18 +1303,20 @@ export const InkCanvas: React.FC = () => {
   }
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    // 零延迟更新 OneNote 风格悬板笔尖点位置（直接改 transform，不触发 React 重渲染）
-    const rect = canvasRef.current?.getBoundingClientRect()
+    // 零延迟更新 OneNote 风格悬板笔尖点位置（复用缓存 rect，彻底消灭循环内 layout 抖动）
+    const rect = canvasRectRef.current || refreshCanvasRect()
     if (rect && cursorDotRef.current) {
       const lx = e.clientX - rect.left
       const ly = e.clientY - rect.top
       cursorDotRef.current.style.transform = `translate3d(${lx}px, ${ly}px, 0)`
-      if (!cursorVisible) setCursorVisible(true)
+      if (!cursorVisibleRef.current) {
+        cursorVisibleRef.current = true
+        setCursorVisible(true)
+      }
     }
 
-    const world = screenToWorld(e.clientX, e.clientY)
     if (tool === 'stamp') {
-      setHoverWorld(world)
+      setHoverWorld(screenToWorldWithRect(e.clientX, e.clientY, rect))
     }
 
     const inter = interactionRef.current
@@ -1024,6 +1352,7 @@ export const InkCanvas: React.FC = () => {
     }
 
     if (inter.mode === 'select' && inter.regionStartWorld) {
+      const world = screenToWorldWithRect(e.clientX, e.clientY, rect)
       const sx = inter.regionStartWorld.x
       const sy = inter.regionStartWorld.y
       setSelectedRegion({
@@ -1036,6 +1365,7 @@ export const InkCanvas: React.FC = () => {
     }
 
     if (inter.mode === 'erase') {
+      const world = screenToWorldWithRect(e.clientX, e.clientY, rect)
       eraseAtWorld(world.x, world.y)
       return
     }
@@ -1043,29 +1373,43 @@ export const InkCanvas: React.FC = () => {
     if (inter.mode === 'draw' && activeStrokeRef.current) {
       const stk = activeStrokeRef.current
       const smooth = settings.canvas.smoothing
-      // 使用 getCoalescedEvents 提取数位板 200Hz 高采样点，同时按 1.2px 距离抽稀避免点数组无限膨胀
+      // 使用 getCoalescedEvents 提取数位板 200Hz 高采样点，并复用单次 rect 零开销换算坐标
       const nativeEv = e.nativeEvent
       const coalesced =
         typeof nativeEv.getCoalescedEvents === 'function' ? nativeEv.getCoalescedEvents() : [nativeEv]
-      const minStep = 1.2 / viewport.scale
+      const minStepSq = (1.2 / viewport.scale) ** 2
+      const rectLeft = rect ? rect.left : 0
+      const rectTop = rect ? rect.top : 0
+      const invScale = 1 / viewport.scale
+      const vx = viewport.x
+      const vy = viewport.y
+      const alpha = 1 - smooth * 0.55
+      const now = Date.now()
+      const pts = stk.points
+      let added = false
 
-      for (const ev of coalesced) {
-        const wpt = screenToWorld(ev.clientX, ev.clientY)
-        const pts = stk.points
+      for (let i = 0; i < coalesced.length; i++) {
+        const ev = coalesced[i]
+        const wx = (ev.clientX - rectLeft - vx) * invScale
+        const wy = (ev.clientY - rectTop - vy) * invScale
         const last = pts[pts.length - 1]
         const rawP = ev.pointerType === 'pen' ? Math.max(0.08, ev.pressure || 0.5) : 0.5
-        const nx = last.x + (wpt.x - last.x) * (1 - smooth * 0.55)
-        const ny = last.y + (wpt.y - last.y) * (1 - smooth * 0.55)
+        const nx = last.x + (wx - last.x) * alpha
+        const ny = last.y + (wy - last.y) * alpha
         const np = last.pressure + (rawP - last.pressure) * 0.45
 
-        if (Math.hypot(nx - last.x, ny - last.y) < minStep) continue
+        const dx = nx - last.x
+        const dy = ny - last.y
+        if (dx * dx + dy * dy < minStepSq) continue
         if (stk.isStraight) {
-          stk.points = [pts[0], { x: wpt.x, y: wpt.y, pressure: np, t: Date.now() }]
+          stk.points = [pts[0], { x: roundCoord(wx), y: roundCoord(wy), pressure: roundPressure(np), t: now }]
+          added = true
         } else if (pts.length < 4000) {
-          pts.push({ x: nx, y: ny, pressure: np, t: Date.now() })
+          pts.push({ x: roundCoord(nx), y: roundCoord(ny), pressure: roundPressure(np), t: now })
+          added = true
         }
       }
-      schedulePresent()
+      if (added) schedulePresent()
     }
   }
 
@@ -1076,11 +1420,84 @@ export const InkCanvas: React.FC = () => {
     if (inter.mode === 'draw' && activeStrokeRef.current) {
       const finished = activeStrokeRef.current
       activeStrokeRef.current = null
-      pushUndoSnapshot()
-      mutateActiveRecord((r) => ({
-        ...r,
-        strokes: [...r.strokes, finished]
-      }))
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current)
+        rafIdRef.current = null
+      }
+
+      // 判断能否 O(1) 直接将本笔增量烤进底层 staticCanvas，完全跳过几万点全量重绘
+      const rec = useAppStore.getState().activeRecord
+      const staticCanvas = staticCanvasRef.current
+      const sync = staticSyncRef.current
+      let canBake = Boolean(rec && staticCanvas && sync && sync.recordId === rec.id)
+
+      if (canBake && rec) {
+        const strokeBounds = getStrokeBounds(finished)
+        const activeVer = rec.activeDraftVersion
+        if (finished.layer === 'draft') {
+          for (const st of rec.stamps) {
+            if (st.layer === 'draft' && st.draftVersion === activeVer) {
+              const r = getStampHitRadius(st.kind, st.scale)
+              if (boundsIntersect(strokeBounds, { minX: st.x - r, minY: st.y - r, maxX: st.x + r, maxY: st.y + r })) {
+                canBake = false
+                break
+              }
+            }
+          }
+          if (canBake && showAnnotations) {
+            for (const s of rec.strokes) {
+              if (s.layer === 'annotation' && boundsIntersect(strokeBounds, getStrokeBounds(s))) {
+                canBake = false
+                break
+              }
+            }
+          }
+          if (canBake && showAnnotations) {
+            for (const st of rec.stamps) {
+              if (st.layer === 'annotation') {
+                const r = getStampHitRadius(st.kind, st.scale)
+                if (boundsIntersect(strokeBounds, { minX: st.x - r, minY: st.y - r, maxX: st.x + r, maxY: st.y + r })) {
+                  canBake = false
+                  break
+                }
+              }
+            }
+          }
+        } else if (finished.layer === 'annotation' && showAnnotations) {
+          for (const st of rec.stamps) {
+            if (st.layer === 'annotation') {
+              const r = getStampHitRadius(st.kind, st.scale)
+              if (boundsIntersect(strokeBounds, { minX: st.x - r, minY: st.y - r, maxX: st.x + r, maxY: st.y + r })) {
+                canBake = false
+                break
+              }
+            }
+          }
+        }
+      }
+
+      if (canBake && staticCanvas) {
+        const isVisibleLayer = finished.layer === 'draft' || showAnnotations
+        if (isVisibleLayer) {
+          const sctx = staticCanvas.getContext('2d')
+          if (sctx) {
+            const dpr = window.devicePixelRatio || 1
+            sctx.save()
+            sctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+            sctx.translate(viewport.x, viewport.y)
+            sctx.scale(viewport.scale, viewport.scale)
+            drawSmoothStroke(sctx, finished, settings.canvas.pressureSensitivity)
+            sctx.restore()
+          }
+        }
+        clearOverlayCanvas()
+        pendingIncrementalStrokeRef.current = finished
+      } else {
+        clearOverlayCanvas()
+        pendingIncrementalStrokeRef.current = null
+      }
+
+      appendStrokeToActiveRecord(finished)
     }
 
     if (inter.mode === 'select') {
@@ -1144,6 +1561,17 @@ export const InkCanvas: React.FC = () => {
       : tool === 'eraser'
         ? '#94a3b8'
         : penColor
+
+  const handleToggleBoldBeige = useCallback(() => {
+    setBoldBeigeHighlight(!useAppStore.getState().boldBeigeHighlight)
+  }, [setBoldBeigeHighlight])
+
+  const handleOpenCardInReader = useCallback(
+    (filePath: string) => {
+      void openMarkdownByPath(filePath)
+    },
+    [openMarkdownByPath]
+  )
 
   return (
     <div
@@ -1306,10 +1734,16 @@ export const InkCanvas: React.FC = () => {
         {/* 顶部可折叠多图题干区（无图时零占位；支持点击居中放置与按住拖拽定位放置） */}
         <ProblemDock resolveDropWorld={resolveDropWorld} />
 
-        {/* 主压感手写画布（进入绘画区自动隐藏系统鼠标，改为 OneNote 风格笔尖点） */}
+        {/* 底层静态笔迹画布（承载底纹/贴图/历史笔迹，书写期间零拷贝） */}
+        <canvas
+          ref={staticCanvasRef}
+          className="w-full h-full block pointer-events-none select-none"
+        />
+
+        {/* 顶层透明动态画布（仅绘制当前落笔增量段与选区/预览，进入绘画区隐藏系统鼠标） */}
         <canvas
           ref={canvasRef}
-          className={`w-full h-full block touch-none ${
+          className={`absolute inset-0 w-full h-full block touch-none ${
             spacePressed || tool === 'pan'
               ? 'cursor-grab'
               : tool === 'region_select'
@@ -1317,13 +1751,15 @@ export const InkCanvas: React.FC = () => {
                 : 'ink-hide-cursor'
           }`}
           onPointerEnter={(e) => {
-            const rect = canvasRef.current?.getBoundingClientRect()
+            const rect = refreshCanvasRect()
             if (rect && cursorDotRef.current) {
               cursorDotRef.current.style.transform = `translate3d(${e.clientX - rect.left}px, ${e.clientY - rect.top}px, 0)`
             }
+            cursorVisibleRef.current = true
             setCursorVisible(true)
           }}
           onPointerLeave={() => {
+            cursorVisibleRef.current = false
             setCursorVisible(false)
             setHoverWorld(null)
           }}
@@ -1422,17 +1858,11 @@ export const InkCanvas: React.FC = () => {
             viewport={viewport}
             baseFontSize={settings.canvas.fontSize || 14}
             boldBeigeHighlight={boldBeigeHighlight}
-            onToggleBoldBeige={() => setBoldBeigeHighlight(!boldBeigeHighlight)}
+            onToggleBoldBeige={handleToggleBoldBeige}
             onBeforeMutate={pushUndoSnapshot}
-            onUpdate={(patch) => updatePinnedCard(card.id, patch)}
-            onRemove={() => removePinnedCard(card.id)}
-            onOpenInReader={
-              card.sourceFilePath
-                ? () => {
-                    void openMarkdownByPath(card.sourceFilePath!)
-                  }
-                : undefined
-            }
+            onUpdateCard={updatePinnedCard}
+            onRemoveCard={removePinnedCard}
+            onOpenInReaderPath={handleOpenCardInReader}
             onToast={showToast}
           />
         ))}
@@ -1574,6 +2004,8 @@ export const InkCanvas: React.FC = () => {
           updateCanvasImage(ci.id, { width: nextW, height: nextH })
         }
         const startHandleDrag = (e: React.PointerEvent) => {
+          if (e.button !== 0) return
+          e.preventDefault()
           e.stopPropagation()
           setSelectedImageId(ci.id)
           pushUndoSnapshot()
@@ -1581,39 +2013,37 @@ export const InkCanvas: React.FC = () => {
           const sy = e.clientY
           const ox = ci.x
           const oy = ci.y
-          const sc = viewport.scale
-          const onMove = (ev: PointerEvent) => {
-            updateCanvasImage(ci.id, {
-              x: Math.round(ox + (ev.clientX - sx) / sc),
-              y: Math.round(oy + (ev.clientY - sy) / sc)
-            })
-          }
-          const onUp = () => {
-            window.removeEventListener('pointermove', onMove)
-            window.removeEventListener('pointerup', onUp)
-          }
-          window.addEventListener('pointermove', onMove)
-          window.addEventListener('pointerup', onUp)
+          const sc = Math.max(0.25, viewport.scale)
+          startRobustPointerDrag({
+            pointerId: e.pointerId,
+            captureTarget: e.currentTarget,
+            onMove: (ev) => {
+              updateCanvasImage(ci.id, {
+                x: Math.round(ox + (ev.clientX - sx) / sc),
+                y: Math.round(oy + (ev.clientY - sy) / sc)
+              })
+            }
+          })
         }
         const startCornerResize = (e: React.PointerEvent) => {
+          if (e.button !== 0) return
+          e.preventDefault()
           e.stopPropagation()
           setSelectedImageId(ci.id)
           pushUndoSnapshot()
           const sx = e.clientX
           const ow = ci.width
           const aspect = ci.height / Math.max(1, ci.width)
-          const sc = viewport.scale
-          const onMove = (ev: PointerEvent) => {
-            const nextW = Math.max(120, Math.min(1600, Math.round(ow + (ev.clientX - sx) / sc)))
-            const nextH = Math.max(80, Math.round(nextW * aspect))
-            updateCanvasImage(ci.id, { width: nextW, height: nextH })
-          }
-          const onUp = () => {
-            window.removeEventListener('pointermove', onMove)
-            window.removeEventListener('pointerup', onUp)
-          }
-          window.addEventListener('pointermove', onMove)
-          window.addEventListener('pointerup', onUp)
+          const sc = Math.max(0.25, viewport.scale)
+          startRobustPointerDrag({
+            pointerId: e.pointerId,
+            captureTarget: e.currentTarget,
+            onMove: (ev) => {
+              const nextW = Math.max(120, Math.min(1600, Math.round(ow + (ev.clientX - sx) / sc)))
+              const nextH = Math.max(80, Math.round(nextW * aspect))
+              updateCanvasImage(ci.id, { width: nextW, height: nextH })
+            }
+          })
         }
         if (ci.locked) {
           return (
@@ -1627,7 +2057,7 @@ export const InkCanvas: React.FC = () => {
                 setSelectedImageId(ci.id)
                 showToast('已解锁图片，可自由拖动 / 缩放 / 删除')
               }}
-              className="absolute z-20 w-6 h-6 rounded-lg border shadow-sm backdrop-blur-sm flex items-center justify-center opacity-55 hover:opacity-100 hover:scale-105 transition select-none"
+              className="absolute z-20 w-6 h-6 rounded-lg border shadow-sm flex items-center justify-center opacity-65 hover:opacity-100 hover:scale-105 transition select-none"
               style={{
                 left: screenX + screenW - 26,
                 top: screenY + screenH - 26,
@@ -1645,7 +2075,7 @@ export const InkCanvas: React.FC = () => {
           <React.Fragment key={ci.id}>
             {/* 图片顶部外侧迷你控制条（拖动 / 放大 / 缩小 / 锁定 / 删除） */}
             <div
-              className="absolute z-20 flex items-center gap-1 px-2 py-0.5 rounded-t-xl rounded-b-md border shadow-sm backdrop-blur-sm text-[11px] select-none"
+              className="absolute z-20 flex items-center gap-1 px-2 py-0.5 rounded-t-xl rounded-b-md border shadow-sm text-[11px] select-none"
               style={{
                 left: screenX,
                 top: screenY - 28,
@@ -1657,7 +2087,7 @@ export const InkCanvas: React.FC = () => {
             >
               <span
                 onPointerDown={startHandleDrag}
-                className="cursor-move flex items-center gap-1 pr-1 font-medium opacity-80 hover:opacity-100 max-w-[130px] truncate"
+                className="cursor-move touch-none flex items-center gap-1 pr-1 font-medium opacity-80 hover:opacity-100 max-w-[130px] truncate"
                 title="按住拖动题目图片位置"
               >
                 <span>⋮⋮</span>
@@ -1708,7 +2138,7 @@ export const InkCanvas: React.FC = () => {
             {/* 右下角等比拖拽缩放小角标 */}
             <div
               onPointerDown={startCornerResize}
-              className="absolute z-20 w-4 h-4 rounded-full border shadow-sm flex items-center justify-center cursor-nwse-resize text-[9px] select-none opacity-75 hover:opacity-100 hover:scale-110 transition"
+              className="absolute z-20 w-4 h-4 rounded-full border shadow-sm flex items-center justify-center cursor-nwse-resize touch-none text-[9px] select-none opacity-75 hover:opacity-100 hover:scale-110 transition"
               style={{
                 left: screenX + screenW - 8,
                 top: screenY + screenH - 8,
@@ -1824,11 +2254,11 @@ export const InkCanvas: React.FC = () => {
         </div>
       )}
 
-      {/* 底部极简浮空笔具胶囊（严控图标数量，零视觉干扰） */}
+      {/* 底部极简浮空笔具胶囊（严控图标数量，零视觉干扰；去掉 backdrop-blur 避免与画布高频重绘引发 GPU 合成卡顿） */}
       <div
-        className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1 px-2 py-1.5 rounded-2xl border shadow-md backdrop-blur-md"
+        className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1 px-2 py-1.5 rounded-2xl border shadow-md"
         style={{
-          backgroundColor: 'var(--bg-surface)',
+          backgroundColor: 'var(--bg-elevated)',
           borderColor: 'var(--border-subtle)',
           color: 'var(--text-primary)'
         }}
@@ -1895,7 +2325,7 @@ export const InkCanvas: React.FC = () => {
 
         <button
           onClick={undo}
-          disabled={undoStack.length === 0}
+          disabled={!canUndo}
           className="p-2 rounded-xl hover:bg-slate-500/10 disabled:opacity-30"
           title="撤销 (Ctrl+Z)"
         >
@@ -1903,7 +2333,7 @@ export const InkCanvas: React.FC = () => {
         </button>
         <button
           onClick={redo}
-          disabled={redoStack.length === 0}
+          disabled={!canRedo}
           className="p-2 rounded-xl hover:bg-slate-500/10 disabled:opacity-30"
           title="重做 (Ctrl+Y)"
         >
@@ -1955,29 +2385,51 @@ const PinnedFormulaCard: React.FC<{
   boldBeigeHighlight: boolean
   onToggleBoldBeige: () => void
   onBeforeMutate: () => void
-  onUpdate: (
+  onUpdateCard: (
+    id: string,
     patch: Partial<
       Pick<PinnedCard, 'x' | 'y' | 'width' | 'height' | 'markdown' | 'fontScale' | 'collapsed' | 'locked'>
     >
   ) => void
-  onRemove: () => void
-  onOpenInReader?: () => void
+  onRemoveCard: (id: string) => void
+  onOpenInReaderPath?: (filePath: string) => void
   onToast: (msg: string) => void
-}> = ({
+}> = React.memo(({
   card,
   viewport,
   baseFontSize,
   boldBeigeHighlight,
   onToggleBoldBeige,
   onBeforeMutate,
-  onUpdate,
-  onRemove,
-  onOpenInReader,
+  onUpdateCard,
+  onRemoveCard,
+  onOpenInReaderPath,
   onToast
 }) => {
+  const cardElRef = useRef<HTMLDivElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
+  const activeDragCancelRef = useRef<(() => void) | null>(null)
   const [tocOpen, setTocOpen] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [dragging, setDragging] = useState(false)
+
+  useEffect(() => {
+    return () => {
+      activeDragCancelRef.current?.()
+      activeDragCancelRef.current = null
+    }
+  }, [])
+
+  const onUpdate = (
+    patch: Partial<
+      Pick<PinnedCard, 'x' | 'y' | 'width' | 'height' | 'markdown' | 'fontScale' | 'collapsed' | 'locked'>
+    >
+  ) => onUpdateCard(card.id, patch)
+  const onRemove = () => onRemoveCard(card.id)
+  const onOpenInReader =
+    card.sourceFilePath && onOpenInReaderPath
+      ? () => onOpenInReaderPath(card.sourceFilePath!)
+      : undefined
 
   const isDoc = card.kind === 'markdown_doc' || Boolean(card.sourceFilePath)
   const cardWidth = Math.max(280, card.width || (isDoc ? 540 : 380))
@@ -1985,51 +2437,96 @@ const PinnedFormulaCard: React.FC<{
   const effectiveFontPx = Math.round(baseFontSize * (fontScale / 100) * 10) / 10
   const headings = useMemo(() => extractMarkdownHeadings(card.markdown || ''), [card.markdown])
 
-  const startMove = (e: React.PointerEvent) => {
+  const startMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || card.locked) return
     e.preventDefault()
     e.stopPropagation()
-    onBeforeMutate()
+    activeDragCancelRef.current?.()
+
     const sx = e.clientX
     const sy = e.clientY
     const ox = card.x
     const oy = card.y
     const sc = Math.max(0.25, viewport.scale || 1)
-    const onMove = (ev: PointerEvent) => {
-      onUpdate({
-        x: Math.round(ox + (ev.clientX - sx) / sc),
-        y: Math.round(oy + (ev.clientY - sy) / sc)
-      })
-    }
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
+    const vx = viewport.x
+    const vy = viewport.y
+    let latestX = ox
+    let latestY = oy
+    let moved = false
+    setDragging(true)
+
+    const cancel = startRobustPointerDrag({
+      pointerId: e.pointerId,
+      captureTarget: e.currentTarget,
+      onMove: (ev) => {
+        const nextX = Math.round(ox + (ev.clientX - sx) / sc)
+        const nextY = Math.round(oy + (ev.clientY - sy) / sc)
+        if (nextX === latestX && nextY === latestY) return
+        latestX = nextX
+        latestY = nextY
+        moved = true
+        // 拖动期间直接改 DOM 坐标（零 React/Store 重渲染，不卡顿不丢松手事件）
+        if (cardElRef.current) {
+          cardElRef.current.style.left = `${latestX * sc + vx}px`
+          cardElRef.current.style.top = `${latestY * sc + vy}px`
+        }
+      },
+      onEnd: () => {
+        activeDragCancelRef.current = null
+        setDragging(false)
+        if (moved) {
+          onBeforeMutate()
+          onUpdate({ x: latestX, y: latestY })
+        }
+      }
+    })
+    activeDragCancelRef.current = cancel
   }
 
-  const startResize = (e: React.PointerEvent) => {
+  const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || card.locked) return
     e.preventDefault()
     e.stopPropagation()
-    onBeforeMutate()
+    activeDragCancelRef.current?.()
+
     const sx = e.clientX
     const sy = e.clientY
     const ow = cardWidth
     const oh = card.height || bodyRef.current?.offsetHeight || 340
     const sc = Math.max(0.25, viewport.scale || 1)
-    const onMove = (ev: PointerEvent) => {
-      const nextW = Math.max(280, Math.min(1200, Math.round(ow + (ev.clientX - sx) / sc)))
-      const nextH = Math.max(140, Math.min(1100, Math.round(oh + (ev.clientY - sy) / sc)))
-      onUpdate({ width: nextW, height: nextH })
-    }
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
+    let latestW = ow
+    let latestH = oh
+    let resized = false
+    setDragging(true)
+
+    const cancel = startRobustPointerDrag({
+      pointerId: e.pointerId,
+      captureTarget: e.currentTarget,
+      onMove: (ev) => {
+        const nextW = Math.max(280, Math.min(1200, Math.round(ow + (ev.clientX - sx) / sc)))
+        const nextH = Math.max(140, Math.min(1100, Math.round(oh + (ev.clientY - sy) / sc)))
+        if (nextW === latestW && nextH === latestH) return
+        latestW = nextW
+        latestH = nextH
+        resized = true
+        if (cardElRef.current) {
+          cardElRef.current.style.width = `${latestW}px`
+        }
+        if (bodyRef.current) {
+          bodyRef.current.style.height = `${latestH}px`
+          bodyRef.current.style.maxHeight = 'none'
+        }
+      },
+      onEnd: () => {
+        activeDragCancelRef.current = null
+        setDragging(false)
+        if (resized) {
+          onBeforeMutate()
+          onUpdate({ width: latestW, height: latestH })
+        }
+      }
+    })
+    activeDragCancelRef.current = cancel
   }
 
   const stepWidth = (delta: number) => {
@@ -2071,8 +2568,9 @@ const PinnedFormulaCard: React.FC<{
 
   return (
     <div
-      className={`absolute z-20 rounded-xl border shadow-lg backdrop-blur-md flex flex-col ${
-        isDoc ? 'ring-1 ring-sky-500/20' : ''
+      ref={cardElRef}
+      className={`absolute z-20 rounded-xl border shadow-lg flex flex-col ${
+        dragging ? 'ring-2 ring-sky-500/60 shadow-2xl' : isDoc ? 'ring-1 ring-sky-500/20' : ''
       }`}
       style={{
         left: card.x * viewport.scale + viewport.x,
@@ -2081,11 +2579,14 @@ const PinnedFormulaCard: React.FC<{
         transform: `scale(${viewport.scale})`,
         transformOrigin: 'top left',
         backgroundColor: 'var(--bg-elevated)',
-        borderColor: isDoc ? 'rgba(14, 165, 233, 0.35)' : 'var(--border-subtle)',
+        borderColor: dragging
+          ? '#0ea5e9'
+          : isDoc
+            ? 'rgba(14, 165, 233, 0.35)'
+            : 'var(--border-subtle)',
         color: 'var(--text-primary)'
       }}
       onPointerDown={(e) => e.stopPropagation()}
-      onPointerUp={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
     >
       {/* 顶部标题栏：左侧拖动区 + 右侧交互工具（目录 / 字号 / 刷新 / 完整阅读 / 折叠 / 锁定 / 宽窄 / 删除） */}
@@ -2097,8 +2598,8 @@ const PinnedFormulaCard: React.FC<{
       >
         <div
           onPointerDown={startMove}
-          className={`flex-1 min-w-0 flex items-center gap-1.5 py-0.5 ${
-            card.locked ? 'cursor-default opacity-80' : 'cursor-move opacity-85 hover:opacity-100'
+          className={`flex-1 min-w-0 flex items-center gap-1.5 py-0.5 touch-none ${
+            card.locked ? 'cursor-default opacity-80' : dragging ? 'cursor-grabbing opacity-100' : 'cursor-move opacity-85 hover:opacity-100'
           }`}
           title={
             card.locked
@@ -2348,7 +2849,7 @@ const PinnedFormulaCard: React.FC<{
             onBeforeMutate()
             onUpdate({ height: undefined })
           }}
-          className="absolute right-0.5 bottom-0.5 w-4 h-4 cursor-nwse-resize flex items-end justify-end p-0.5 opacity-50 hover:opacity-100"
+          className="absolute right-0.5 bottom-0.5 w-4 h-4 cursor-nwse-resize touch-none flex items-end justify-end p-0.5 opacity-50 hover:opacity-100"
           title="拖动调整小窗口宽高（双击恢复自适应高度）"
         >
           <svg viewBox="0 0 12 12" className="w-3 h-3 text-slate-400">
@@ -2358,4 +2859,4 @@ const PinnedFormulaCard: React.FC<{
       )}
     </div>
   )
-}
+})

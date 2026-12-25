@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Code2, Eye, AlertTriangle, ZoomIn, ZoomOut, Maximize2, RotateCcw, X } from 'lucide-react'
+import { startRobustPointerDrag } from '../../utils/pointerDrag'
 
 interface MermaidBlockProps {
   chart: string
@@ -189,16 +190,16 @@ export const MermaidBlock: React.FC<MermaidBlockProps> = React.memo(({ chart }) 
     const sy = e.clientY
     const ox = modalOffset.x
     const oy = modalOffset.y
-    const onMove = (ev: PointerEvent) => {
-      setModalOffset({ x: ox + (ev.clientX - sx), y: oy + (ev.clientY - sy) })
-    }
-    const onUp = () => {
-      setDraggingModal(false)
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
+    startRobustPointerDrag({
+      pointerId: e.pointerId,
+      captureTarget: e.currentTarget,
+      onMove: (ev) => {
+        setModalOffset({ x: ox + (ev.clientX - sx), y: oy + (ev.clientY - sy) })
+      },
+      onEnd: () => {
+        setDraggingModal(false)
+      }
+    })
   }
 
   const inlineSvgStyle: React.CSSProperties | undefined =

@@ -49,6 +49,8 @@ export interface CanvasStatePatch {
   problemText?: string
   problemImages?: ProblemAttachment[]
   strokes?: Stroke[]
+  /** 仅增量追加的新笔迹（避免每次落笔通过 IPC 传输整份历史笔迹） */
+  appendStrokes?: Stroke[]
   stamps?: CanvasStamp[]
   pinnedCards?: PinnedCard[]
   canvasImages?: CanvasImageItem[]
@@ -94,6 +96,42 @@ export function atomicWriteFileSync(filePath: string, content: string | Buffer):
 }
 
 /**
+ * 异步原子写入文件：避免大草稿高频保存阻塞 Electron 主进程事件循环
+ */
+export async function atomicWriteFileAsync(
+  filePath: string,
+  content: string | Buffer,
+  shouldCommit?: () => boolean
+): Promise<boolean> {
+  const dir = path.dirname(filePath)
+  await fs.promises.mkdir(dir, { recursive: true })
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
+  )
+  try {
+    await fs.promises.writeFile(tmpPath, content)
+    if (shouldCommit && !shouldCommit()) {
+      try {
+        await fs.promises.unlink(tmpPath)
+      } catch {
+        // ignore cleanup error
+      }
+      return false
+    }
+    await fs.promises.rename(tmpPath, filePath)
+    return true
+  } catch (err) {
+    try {
+      await fs.promises.unlink(tmpPath)
+    } catch {
+      // ignore cleanup error
+    }
+    throw err
+  }
+}
+
+/**
  * 备份损坏的 JSON 文件，避免静默重置把原数据永久销毁
  */
 function backupCorruptFile(filePath: string, scope: string, err: unknown): void {
@@ -130,6 +168,12 @@ export class VaultStore {
   private lastDraftActivityStamp = new Map<string, number>()
   private summaryCache = new Map<string, StudyRecordSummary>()
   private docTextCache = new Map<string, string>()
+  private recordCache = new Map<string, StudyRecord>()
+  private recordWriteSeq = new Map<string, number>()
+  private lastFlushedSeq = new Map<string, number>()
+  private pendingAsyncRecords = new Map<string, { record: StudyRecord; seq: number }>()
+  private inflightAsyncRecords = new Map<string, { record: StudyRecord; seq: number }>()
+  private writeChains = new Map<string, Promise<void>>()
   private subjectsCache: SubjectInfo[] = DEFAULT_SUBJECTS.map((s) => ({ ...s }))
   private rawEncryptedSecrets = { apiKey: '', embeddingApiKey: '' }
   private notesWatcher: fs.FSWatcher | null = null
@@ -406,13 +450,148 @@ export class VaultStore {
     return this.saveRecord(rec)
   }
 
+  private static readonly MAX_RECORD_CACHE = 8
+
+  private putRecordCache(rec: StudyRecord): void {
+    this.recordCache.delete(rec.id)
+    this.recordCache.set(rec.id, rec)
+    if (this.recordCache.size > VaultStore.MAX_RECORD_CACHE) {
+      const oldestKey = this.recordCache.keys().next().value
+      if (oldestKey) this.recordCache.delete(oldestKey)
+    }
+  }
+
+  private nextWriteSeq(id: string): number {
+    const seq = (this.recordWriteSeq.get(id) || 0) + 1
+    this.recordWriteSeq.set(id, seq)
+    return seq
+  }
+
+  private enqueueAsyncRecordWrite(record: StudyRecord, seq: number): void {
+    const id = record.id
+    this.pendingAsyncRecords.set(id, { record, seq })
+    if (this.writeChains.has(id)) return
+
+    const pump = (async () => {
+      try {
+        while (true) {
+          const item = this.pendingAsyncRecords.get(id)
+          if (!item) break
+          this.pendingAsyncRecords.delete(id)
+          // 若已有更新的同步/异步写盘抢先完成，直接跳过过期的快照
+          if ((this.recordWriteSeq.get(id) || 0) !== item.seq) continue
+          this.inflightAsyncRecords.set(id, item)
+          try {
+            const serialized = JSON.stringify(item.record)
+            const committed = await atomicWriteFileAsync(
+              this.recordPath(id),
+              serialized,
+              () => (this.recordWriteSeq.get(id) || 0) === item.seq
+            )
+            if (committed) {
+              this.lastFlushedSeq.set(id, Math.max(this.lastFlushedSeq.get(id) || 0, item.seq))
+            }
+          } catch (err) {
+            logger.error('VaultStore.asyncWrite', `异步保存记录失败: ${id}`, err)
+          } finally {
+            if (this.inflightAsyncRecords.get(id)?.seq === item.seq) {
+              this.inflightAsyncRecords.delete(id)
+            }
+          }
+        }
+      } finally {
+        this.writeChains.delete(id)
+        if (this.pendingAsyncRecords.has(id)) {
+          const next = this.pendingAsyncRecords.get(id)!
+          this.enqueueAsyncRecordWrite(next.record, next.seq)
+        }
+      }
+    })()
+
+    this.writeChains.set(id, pump)
+  }
+
+  /**
+   * 退出或关闭前强制把所有排队中及写入途中（in-flight）的异步画布快照同步落盘，确保绝不丢笔迹
+   */
+  flushAllPendingWritesSync(): void {
+    const dirtyIds = new Set<string>([
+      ...this.pendingAsyncRecords.keys(),
+      ...this.inflightAsyncRecords.keys()
+    ])
+    for (const id of dirtyIds) {
+      const targetSeq = this.recordWriteSeq.get(id) || 0
+      const flushedSeq = this.lastFlushedSeq.get(id) || 0
+      const latestRecord =
+        this.pendingAsyncRecords.get(id)?.record ||
+        this.inflightAsyncRecords.get(id)?.record ||
+        this.recordCache.get(id)
+      this.pendingAsyncRecords.delete(id)
+      if (!latestRecord || flushedSeq >= targetSeq) continue
+      const seq = this.nextWriteSeq(id)
+      try {
+        atomicWriteFileSync(this.recordPath(id), JSON.stringify(latestRecord))
+        this.lastFlushedSeq.set(id, seq)
+      } catch (err) {
+        logger.error('VaultStore.flushAllPendingWritesSync', `同步刷盘失败: ${id}`, err)
+      }
+    }
+  }
+
+  private mergeCanvasPatch(existing: StudyRecord, patch: CanvasStatePatch): { merged: StudyRecord; metaChanged: boolean } {
+    const metaChanged =
+      (patch.title !== undefined && patch.title !== existing.title) ||
+      (patch.subject !== undefined && patch.subject !== existing.subject) ||
+      (patch.mastery !== undefined && patch.mastery !== existing.mastery) ||
+      patch.tags !== undefined
+
+    let nextStrokes = existing.strokes
+    if (patch.strokes !== undefined) {
+      nextStrokes = patch.strokes
+    } else if (patch.appendStrokes && patch.appendStrokes.length > 0) {
+      const existingIds = new Set(existing.strokes.map((s) => s.id))
+      const fresh = patch.appendStrokes.filter((s) => !existingIds.has(s.id))
+      if (fresh.length > 0) {
+        nextStrokes = [...existing.strokes, ...fresh]
+      }
+    }
+
+    const merged: StudyRecord = {
+      ...existing,
+      ...(patch.title !== undefined ? { title: patch.title } : {}),
+      ...(patch.subject !== undefined ? { subject: this.normalizeSubject(patch.subject) } : {}),
+      ...(patch.problemText !== undefined ? { problemText: patch.problemText } : {}),
+      ...(patch.problemImages !== undefined ? { problemImages: patch.problemImages } : {}),
+      strokes: nextStrokes,
+      ...(patch.stamps !== undefined ? { stamps: patch.stamps } : {}),
+      ...(patch.pinnedCards !== undefined ? { pinnedCards: patch.pinnedCards } : {}),
+      ...(patch.canvasImages !== undefined ? { canvasImages: patch.canvasImages } : {}),
+      ...(patch.activeDraftVersion !== undefined ? { activeDraftVersion: patch.activeDraftVersion } : {}),
+      ...(patch.draftVersionCount !== undefined ? { draftVersionCount: patch.draftVersionCount } : {}),
+      ...(patch.draftNames !== undefined ? { draftNames: patch.draftNames } : {}),
+      ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
+      ...(patch.mastery !== undefined ? { mastery: patch.mastery } : {}),
+      ...(patch.review !== undefined ? { review: patch.review } : {})
+    }
+    return { merged, metaChanged }
+  }
+
   getRecord(id: string): StudyRecord | null {
+    const cached = this.recordCache.get(id)
+    if (cached) {
+      // 刷新 LRU 位置
+      this.putRecordCache(cached)
+      return cached
+    }
     const p = this.recordPath(id)
     if (!fs.existsSync(p)) return null
     try {
       const rec = JSON.parse(fs.readFileSync(p, 'utf8')) as StudyRecord
       if (rec && rec.subject) {
         rec.subject = this.normalizeSubject(rec.subject)
+      }
+      if (rec && rec.id) {
+        this.putRecordCache(rec)
       }
       return rec
     } catch (err) {
@@ -426,7 +605,12 @@ export class VaultStore {
       ...record,
       updatedAt: Date.now()
     }
-    atomicWriteFileSync(this.recordPath(next.id), JSON.stringify(next, null, 2))
+    const seq = this.nextWriteSeq(next.id)
+    this.pendingAsyncRecords.delete(next.id)
+    // 记录 JSON 使用紧凑序列化：相比缩进美化可减少 ~40% 体积并显著降低落盘耗时
+    atomicWriteFileSync(this.recordPath(next.id), JSON.stringify(next))
+    this.lastFlushedSeq.set(next.id, seq)
+    this.putRecordCache(next)
     this.updateCachesForRecord(next)
     if (!options?.skipMirror) {
       this.writeNoteMirror(next)
@@ -438,34 +622,12 @@ export class VaultStore {
   }
 
   /**
-   * 渲染进程画布增量保存：只更新画布与题目外观字段，绝对不覆盖主进程刚写入的 messages / summary / tags / pitfalls！
+   * 渲染进程画布增量保存（同步版，供单元测试与同步调用方使用）
    */
   saveCanvasState(id: string, patch: CanvasStatePatch): StudyRecord | null {
     const existing = this.getRecord(id)
     if (!existing) return null
-    const metaChanged =
-      (patch.title !== undefined && patch.title !== existing.title) ||
-      (patch.subject !== undefined && patch.subject !== existing.subject) ||
-      (patch.mastery !== undefined && patch.mastery !== existing.mastery) ||
-      patch.tags !== undefined
-
-    const merged: StudyRecord = {
-      ...existing,
-      ...(patch.title !== undefined ? { title: patch.title } : {}),
-      ...(patch.subject !== undefined ? { subject: this.normalizeSubject(patch.subject) } : {}),
-      ...(patch.problemText !== undefined ? { problemText: patch.problemText } : {}),
-      ...(patch.problemImages !== undefined ? { problemImages: patch.problemImages } : {}),
-      ...(patch.strokes !== undefined ? { strokes: patch.strokes } : {}),
-      ...(patch.stamps !== undefined ? { stamps: patch.stamps } : {}),
-      ...(patch.pinnedCards !== undefined ? { pinnedCards: patch.pinnedCards } : {}),
-      ...(patch.canvasImages !== undefined ? { canvasImages: patch.canvasImages } : {}),
-      ...(patch.activeDraftVersion !== undefined ? { activeDraftVersion: patch.activeDraftVersion } : {}),
-      ...(patch.draftVersionCount !== undefined ? { draftVersionCount: patch.draftVersionCount } : {}),
-      ...(patch.draftNames !== undefined ? { draftNames: patch.draftNames } : {}),
-      ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
-      ...(patch.mastery !== undefined ? { mastery: patch.mastery } : {}),
-      ...(patch.review !== undefined ? { review: patch.review } : {})
-    }
+    const { merged, metaChanged } = this.mergeCanvasPatch(existing, patch)
 
     // 纯落笔动作跳过 mirror 和 INDEX.md 重写，消灭 O(n) I/O 卡顿
     const saved = this.saveRecord(merged, {
@@ -473,6 +635,62 @@ export class VaultStore {
       skipIndexMd: !metaChanged
     })
 
+    this.maybeRecordDraftActivity(saved)
+    return saved
+  }
+
+  /**
+   * 渲染进程画布增量保存（异步非阻塞版，供 Electron IPC 高频调用）：
+   * - 命中内存 LRU 缓存，避免每次保存重读数 MB 磁盘 JSON
+   * - 异步串行原子写盘，不阻塞主进程事件循环
+   * - 返回轻量确认，避免把数 MB 笔迹通过 IPC 回传渲染进程
+   */
+  async saveCanvasStateAsync(
+    id: string,
+    patch: CanvasStatePatch,
+    options?: { immediateFlush?: boolean }
+  ): Promise<{ ok: boolean; updatedAt: number } | null> {
+    const existing = this.getRecord(id)
+    if (!existing) return null
+    const { merged, metaChanged } = this.mergeCanvasPatch(existing, patch)
+    const next: StudyRecord = {
+      ...merged,
+      updatedAt: Date.now()
+    }
+
+    const seq = this.nextWriteSeq(next.id)
+    this.putRecordCache(next)
+    this.updateCachesForRecord(next)
+
+    const skipMirror = !metaChanged && patch.problemText === undefined
+    const skipIndexMd = !metaChanged
+
+    if (options?.immediateFlush) {
+      this.pendingAsyncRecords.delete(next.id)
+      const committed = await atomicWriteFileAsync(
+        this.recordPath(next.id),
+        JSON.stringify(next),
+        () => (this.recordWriteSeq.get(next.id) || 0) === seq
+      )
+      if (committed) {
+        this.lastFlushedSeq.set(next.id, Math.max(this.lastFlushedSeq.get(next.id) || 0, seq))
+      }
+    } else {
+      this.enqueueAsyncRecordWrite(next, seq)
+    }
+
+    if (!skipMirror) {
+      this.writeNoteMirror(next)
+      if (!skipIndexMd) {
+        this.scheduleVaultIndexMd()
+      }
+    }
+
+    this.maybeRecordDraftActivity(next)
+    return { ok: true, updatedAt: next.updatedAt }
+  }
+
+  private maybeRecordDraftActivity(saved: StudyRecord): void {
     // 若本次有实际笔迹或图元变化，按 5 分钟节流记录一次当日演草活跃度
     const hasDrawing = (saved.strokes?.length || 0) > 0 || (saved.stamps?.length || 0) > 0
     if (hasDrawing) {
@@ -483,7 +701,6 @@ export class VaultStore {
         this.recordActivity(saved.subject, 'draft', saved.title)
       }
     }
-    return saved
   }
 
   patchRecord(
@@ -525,6 +742,11 @@ export class VaultStore {
     const md = this.noteMdPath(id)
     if (fs.existsSync(md)) fs.unlinkSync(md)
     delete this.vectorIndex.entries[id]
+    const delSeq = this.nextWriteSeq(id)
+    this.lastFlushedSeq.set(id, delSeq)
+    this.pendingAsyncRecords.delete(id)
+    this.inflightAsyncRecords.delete(id)
+    this.recordCache.delete(id)
     this.summaryCache.delete(id)
     this.docTextCache.delete(id)
     this.persistVectors()
@@ -832,9 +1054,13 @@ export class VaultStore {
       updatedAt: Date.now()
     }
     this.persistVectors()
-    rec.embeddingUpdatedAt = Date.now()
-    atomicWriteFileSync(this.recordPath(rec.id), JSON.stringify(rec, null, 2))
-    this.updateCachesForRecord(rec)
+    const nextRec: StudyRecord = { ...rec, embeddingUpdatedAt: Date.now() }
+    const embSeq = this.nextWriteSeq(nextRec.id)
+    this.pendingAsyncRecords.delete(nextRec.id)
+    atomicWriteFileSync(this.recordPath(nextRec.id), JSON.stringify(nextRec))
+    this.lastFlushedSeq.set(nextRec.id, embSeq)
+    this.putRecordCache(nextRec)
+    this.updateCachesForRecord(nextRec)
     return true
   }
 

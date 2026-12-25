@@ -53,11 +53,32 @@ function isPointNearStroke(
   return false
 }
 
+const CommittedReaderStrokes: React.FC<{
+  strokes: ReaderInkStroke[]
+  w: number
+  h: number
+}> = React.memo(({ strokes, w, h }) => (
+  <>
+    {strokes.map((st) => (
+      <path
+        key={st.id}
+        d={buildSvgPath(st.points, w, h)}
+        fill="none"
+        stroke={st.color}
+        strokeWidth={st.width}
+        strokeOpacity={st.opacity}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    ))}
+  </>
+))
+
 /**
  * 覆盖在 Markdown 正文容器上的透明数位板手写批注层：
  * - 复用草稿画布同款 OneNote 悬板笔尖点（dot / ring / crossdot / glow）
  * - 完整支持数位板三键侧键映射（侧键橡皮擦、撤销、拖屏滚动、局部框选截图问导师）
- * - 支持框选原文 + 手写推导高清截图直发浮窗导师
+ * - 动态书写笔迹直接更新单个 <path> DOM，历史笔迹 React.memo 隔离，书写期间零 React 重渲染
  */
 export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
   mode,
@@ -70,10 +91,13 @@ export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
 }) => {
   const settings = useAppStore((s) => s.settings)
   const svgRef = useRef<SVGSVGElement | null>(null)
+  const svgRectRef = useRef<DOMRect | null>(null)
+  const draftPathRef = useRef<SVGPathElement | null>(null)
+  const draftRafRef = useRef<number | null>(null)
   const cursorDotRef = useRef<HTMLDivElement | null>(null)
+  const tempEraserHoverRef = useRef(false)
 
   const [box, setBox] = useState<{ w: number; h: number }>({ w: 800, h: 600 })
-  const [draftStroke, setDraftStroke] = useState<ReaderInkStroke | null>(null)
   const [cursorVisible, setCursorVisible] = useState(false)
   const [tempEraserHover, setTempEraserHover] = useState(false)
   const [selectBox, setSelectBox] = useState<{
@@ -101,38 +125,77 @@ export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
     if (!el) return
     const update = () => {
       const rect = el.getBoundingClientRect()
+      svgRectRef.current = rect
       if (rect.width > 10 && rect.height > 10) {
-        setBox({ w: rect.width, h: rect.height })
+        setBox((prev) =>
+          Math.abs(prev.w - rect.width) < 0.5 && Math.abs(prev.h - rect.height) < 0.5
+            ? prev
+            : { w: rect.width, h: rect.height }
+        )
       }
     }
     update()
     const ro = new ResizeObserver(update)
     ro.observe(el)
-    return () => ro.disconnect()
+    return () => {
+      ro.disconnect()
+      if (draftRafRef.current !== null) cancelAnimationFrame(draftRafRef.current)
+    }
   }, [])
 
-  const getLocalCoord = (e: React.PointerEvent<SVGSVGElement>) => {
-    const rect = svgRef.current!.getBoundingClientRect()
-    const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left))
-    const y = Math.max(0, Math.min(rect.height, e.clientY - rect.top))
+  const flushDraftPathDom = () => {
+    draftRafRef.current = null
+    const pathEl = draftPathRef.current
+    const draft = draftRef.current
+    if (!pathEl) return
+    if (!draft) {
+      pathEl.setAttribute('d', '')
+      return
+    }
+    const rect = svgRectRef.current
+    const w = rect?.width || box.w
+    const h = rect?.height || box.h
+    pathEl.setAttribute('stroke', draft.color)
+    pathEl.setAttribute('stroke-width', String(draft.width))
+    pathEl.setAttribute('stroke-opacity', String(draft.opacity))
+    pathEl.setAttribute('d', buildSvgPath(draft.points, w, h))
+  }
+
+  const scheduleDraftPathDom = () => {
+    if (draftRafRef.current !== null) return
+    draftRafRef.current = requestAnimationFrame(flushDraftPathDom)
+  }
+
+  const getLocalCoord = (clientX: number, clientY: number, rectOverride?: DOMRect | null) => {
+    const rect = rectOverride || svgRectRef.current || svgRef.current!.getBoundingClientRect()
+    const x = Math.max(0, Math.min(rect.width, clientX - rect.left))
+    const y = Math.max(0, Math.min(rect.height, clientY - rect.top))
     return {
       x,
       y,
-      rx: rect.width > 0 ? x / rect.width : 0,
-      ry: rect.height > 0 ? y / rect.height : 0,
+      rx: rect.width > 0 ? Math.round((x / rect.width) * 100000) / 100000 : 0,
+      ry: rect.height > 0 ? Math.round((y / rect.height) * 100000) / 100000 : 0,
       w: rect.width,
       h: rect.height
     }
   }
 
-  const updateCursorVisual = (e: React.PointerEvent<SVGSVGElement>) => {
-    const rect = svgRef.current?.getBoundingClientRect()
+  const updateCursorVisual = (e: React.PointerEvent<SVGSVGElement>, refreshRect = false) => {
+    const rect =
+      refreshRect && svgRef.current
+        ? (svgRectRef.current = svgRef.current.getBoundingClientRect())
+        : svgRectRef.current || (svgRef.current ? (svgRectRef.current = svgRef.current.getBoundingClientRect()) : null)
     if (rect && cursorDotRef.current) {
       cursorDotRef.current.style.transform = `translate3d(${e.clientX - rect.left}px, ${e.clientY - rect.top}px, 0)`
     }
     const bindings = resolvePenButtons(settings.canvas)
     const mapped = getPenMappedAction(e, bindings)
-    setTempEraserHover(mapped === 'eraser')
+    const nextHover = mapped === 'eraser'
+    if (nextHover !== tempEraserHoverRef.current) {
+      tempEraserHoverRef.current = nextHover
+      setTempEraserHover(nextHover)
+    }
+    return rect
   }
 
   const eraseAt = (x: number, y: number, w: number, h: number) => {
@@ -146,7 +209,7 @@ export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     if (mode === 'browse') return
-    updateCursorVisual(e)
+    const rect = updateCursorVisual(e, true)
 
     const bindings = resolvePenButtons(settings.canvas)
     const mappedAction = getPenMappedAction(e, bindings)
@@ -182,11 +245,14 @@ export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
       svgRef.current?.setPointerCapture(e.pointerId)
     } catch {}
 
-    const pt = getLocalCoord(e)
+    const pt = getLocalCoord(e.clientX, e.clientY, rect)
     activeOpRef.current = op
 
     if (op === 'erase') {
-      setTempEraserHover(true)
+      if (!tempEraserHoverRef.current) {
+        tempEraserHoverRef.current = true
+        setTempEraserHover(true)
+      }
       eraseAt(pt.x, pt.y, pt.w, pt.h)
       return
     }
@@ -213,7 +279,7 @@ export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
       return
     }
 
-    // 正常落笔（钢笔 / 荧光笔）
+    // 正常落笔（钢笔 / 荧光笔）— 直接操作单个 <path> DOM，零 React 重渲染
     const isRedOverride = mappedAction === 'red_pen'
     const drawTool = isRedOverride ? 'pen' : mode === 'highlighter' ? 'highlighter' : 'pen'
     const next: ReaderInkStroke = {
@@ -225,19 +291,18 @@ export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
       points: [{ rx: pt.rx, ry: pt.ry }]
     }
     draftRef.current = next
-    setDraftStroke(next)
+    flushDraftPathDom()
   }
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     if (mode === 'browse') return
-    updateCursorVisual(e)
+    const rect = updateCursorVisual(e, false)
 
     const op = activeOpRef.current
     if (op === 'none') return
 
-    const pt = getLocalCoord(e)
-
     if (op === 'erase') {
+      const pt = getLocalCoord(e.clientX, e.clientY, rect)
       eraseAt(pt.x, pt.y, pt.w, pt.h)
       return
     }
@@ -252,6 +317,7 @@ export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
     }
 
     if (op === 'region') {
+      const pt = getLocalCoord(e.clientX, e.clientY, rect)
       setSelectBox((prev) =>
         prev
           ? {
@@ -267,29 +333,45 @@ export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
     }
 
     if (op === 'draw' && draftRef.current) {
-      const last = draftRef.current.points[draftRef.current.points.length - 1]
-      const dx = (pt.rx - last.rx) * pt.w
-      const dy = (pt.ry - last.ry) * pt.h
-      if (dx * dx + dy * dy < 3.2) return
-
-      const updated: ReaderInkStroke = {
-        ...draftRef.current,
-        points: [...draftRef.current.points, { rx: pt.rx, ry: pt.ry }]
+      const nativeEv = e.nativeEvent
+      const coalesced =
+        typeof nativeEv.getCoalescedEvents === 'function' ? nativeEv.getCoalescedEvents() : [nativeEv]
+      const pts = draftRef.current.points
+      let added = false
+      for (let i = 0; i < coalesced.length; i++) {
+        const ev = coalesced[i]
+        const pt = getLocalCoord(ev.clientX, ev.clientY, rect)
+        const last = pts[pts.length - 1]
+        const dx = (pt.rx - last.rx) * pt.w
+        const dy = (pt.ry - last.ry) * pt.h
+        if (dx * dx + dy * dy < 3.2) continue
+        pts.push({ rx: pt.rx, ry: pt.ry })
+        added = true
       }
-      draftRef.current = updated
-      setDraftStroke(updated)
+      if (added) {
+        scheduleDraftPathDom()
+      }
     }
   }
 
   const finishOp = () => {
     const op = activeOpRef.current
     activeOpRef.current = 'none'
-    setTempEraserHover(false)
+    if (tempEraserHoverRef.current) {
+      tempEraserHoverRef.current = false
+      setTempEraserHover(false)
+    }
 
     if (op === 'draw' && draftRef.current) {
+      if (draftRafRef.current !== null) {
+        cancelAnimationFrame(draftRafRef.current)
+        draftRafRef.current = null
+      }
       const committed = draftRef.current
       draftRef.current = null
-      setDraftStroke(null)
+      if (draftPathRef.current) {
+        draftPathRef.current.setAttribute('d', '')
+      }
       onChangeStrokes([...strokesRef.current, committed])
       return
     }
@@ -318,7 +400,6 @@ export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
     }
   }
 
-  const allStrokes = draftStroke ? [...strokes, draftStroke] : strokes
   const interactive = mode !== 'browse'
   const useCustomPenCursor =
     mode === 'pen' || mode === 'highlighter' || mode === 'eraser'
@@ -343,12 +424,15 @@ export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
         }}
         onPointerEnter={(e) => {
           if (!interactive) return
-          updateCursorVisual(e)
+          updateCursorVisual(e, true)
           setCursorVisible(true)
         }}
         onPointerLeave={() => {
           setCursorVisible(false)
-          setTempEraserHover(false)
+          if (tempEraserHoverRef.current) {
+            tempEraserHoverRef.current = false
+            setTempEraserHover(false)
+          }
         }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
@@ -364,18 +448,8 @@ export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
               : ''
         }`}
       >
-        {allStrokes.map((st) => (
-          <path
-            key={st.id}
-            d={buildSvgPath(st.points, box.w, box.h)}
-            fill="none"
-            stroke={st.color}
-            strokeWidth={st.width}
-            strokeOpacity={st.opacity}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        ))}
+        <CommittedReaderStrokes strokes={strokes} w={box.w} h={box.h} />
+        <path ref={draftPathRef} fill="none" strokeLinecap="round" strokeLinejoin="round" />
 
         {/* 局部框选问导师时的虚线框 */}
         {selectBox && selWidth > 4 && selHeight > 4 && (

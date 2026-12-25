@@ -76,7 +76,11 @@ export interface CwkApiBridge {
   getRecord(id: string): Promise<StudyRecord | null>
   createRecord(subject?: SubjectId, title?: string): Promise<StudyRecord>
   saveRecord(record: StudyRecord): Promise<StudyRecord>
-  saveCanvasState(id: string, patch: CanvasStatePatch): Promise<StudyRecord | null>
+  saveCanvasState(
+    id: string,
+    patch: CanvasStatePatch,
+    options?: { immediateFlush?: boolean }
+  ): Promise<{ ok: boolean; updatedAt: number } | null>
   onFlushBeforeQuit(cb: () => void): () => void
   notifyFlushDone(): void
   onShortcutWarning(cb: (msg: string) => void): () => void
@@ -188,7 +192,7 @@ const api: CwkApiBridge = {
   getRecord: (id) => ipcRenderer.invoke('cwk:get-record', id),
   createRecord: (subj, title) => ipcRenderer.invoke('cwk:create-record', subj, title),
   saveRecord: (rec) => ipcRenderer.invoke('cwk:save-record', rec),
-  saveCanvasState: (id, patch) => ipcRenderer.invoke('cwk:save-canvas-state', id, patch),
+  saveCanvasState: (id, patch, options) => ipcRenderer.invoke('cwk:save-canvas-state', id, patch, options),
   onFlushBeforeQuit: (cb) => {
     const h = () => cb()
     ipcRenderer.on('cwk:flush-before-quit', h)

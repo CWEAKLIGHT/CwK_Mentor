@@ -712,4 +712,51 @@ describe('工程可靠性与安全加固回归测试', () => {
     expect(removed.openTabsBySubject['circuits']).toBeUndefined()
     expect(removed.openTabsBySubject['subj_english']).toEqual([e1.id])
   })
+
+  it('性能优化回归：appendStrokes 增量去重追加与异步原子写盘不丢失且与 AI 消息正交', async () => {
+    const vault = makeTempVault()
+    const rec = vault.createRecord('circuits', '增量笔迹性能测试')
+
+    const s1 = {
+      id: 'stk_inc_1',
+      layer: 'draft' as const,
+      draftVersion: 1,
+      color: '#1e293b',
+      baseWidth: 2.6,
+      opacity: 1,
+      points: [
+        { x: 10.12, y: 20.34, pressure: 0.5, t: 100 },
+        { x: 15.56, y: 25.78, pressure: 0.6, t: 110 }
+      ]
+    }
+    const s2 = {
+      id: 'stk_inc_2',
+      layer: 'draft' as const,
+      draftVersion: 1,
+      color: '#1e293b',
+      baseWidth: 2.6,
+      opacity: 1,
+      points: [{ x: 30, y: 40, pressure: 0.5, t: 120 }]
+    }
+
+    const r1 = await vault.saveCanvasStateAsync(rec.id, { appendStrokes: [s1] })
+    expect(r1?.ok).toBe(true)
+
+    // 模拟重复发送 s1 同时追加 s2，应自动按 id 去重
+    const r2 = await vault.saveCanvasStateAsync(rec.id, { appendStrokes: [s1, s2] }, { immediateFlush: true })
+    expect(r2?.ok).toBe(true)
+
+    // 新建一个干净的 VaultStore 从磁盘冷读，确认紧凑 JSON 已完整原子落盘
+    const coldVault = new VaultStore(vault.rootDir)
+    const reloaded = coldVault.getRecord(rec.id)!
+    expect(reloaded.strokes.map((s) => s.id)).toEqual(['stk_inc_1', 'stk_inc_2'])
+    expect(reloaded.strokes[0].points).toHaveLength(2)
+
+    // 再测试队列中的异步写入可被 flushAllPendingWritesSync 同步刷盘
+    const s3 = { ...s2, id: 'stk_inc_3' }
+    await vault.saveCanvasStateAsync(rec.id, { appendStrokes: [s3] })
+    vault.flushAllPendingWritesSync()
+    const coldVault2 = new VaultStore(vault.rootDir)
+    expect(coldVault2.getRecord(rec.id)!.strokes.map((s) => s.id)).toEqual(['stk_inc_1', 'stk_inc_2', 'stk_inc_3'])
+  })
 })

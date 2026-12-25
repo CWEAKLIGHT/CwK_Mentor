@@ -56,7 +56,10 @@ export const App: React.FC = () => {
   const records = useAppStore((s) => s.records)
   const activeSubjectId = useAppStore((s) => s.activeSubjectId)
   const openRecordIds = useAppStore((s) => s.openRecordIds)
-  const activeRecord = useAppStore((s) => s.activeRecord)
+  const activeRecordId = useAppStore((s) => s.activeRecord?.id ?? null)
+  const activeRecordTitle = useAppStore((s) => s.activeRecord?.title ?? '')
+  const activeRecordSubject = useAppStore((s) => s.activeRecord?.subject)
+  const activeRecordTags = useAppStore((s) => s.activeRecord?.tags)
   const activeModal = useAppStore((s) => s.activeModal)
   const heatmapOpen = useAppStore((s) => s.heatmapOpen)
   const mentorOpen = useAppStore((s) => s.mentorOpen)
@@ -238,7 +241,7 @@ export const App: React.FC = () => {
   const subjects = settings.subjects?.length ? settings.subjects : DEFAULT_SUBJECTS
   const currentSubject =
     subjects.find((s) => s.id === activeSubjectId) ||
-    subjects.find((s) => s.id === activeRecord?.subject) ||
+    subjects.find((s) => s.id === activeRecordSubject) ||
     subjects[0]
 
   return (
@@ -270,7 +273,7 @@ export const App: React.FC = () => {
           <span className="text-xs font-bold tracking-tight opacity-85 select-none">CwK_Mentor</span>
           <span className="opacity-25">/</span>
 
-          {activeRecord && (
+          {activeRecordId && (
             <>
               <select
                 value={currentSubject.id}
@@ -296,7 +299,7 @@ export const App: React.FC = () => {
               </select>
 
               <input
-                value={activeRecord.title}
+                value={activeRecordTitle}
                 onChange={(e) => mutateActiveRecord((r) => ({ ...r, title: e.target.value }))}
                 className="text-xs bg-transparent outline-none px-1.5 py-0.5 rounded-md hover:bg-slate-500/8 focus:bg-slate-500/10 w-52 sm:w-64 truncate"
                 title="点击修改当前演算页标题"
@@ -395,12 +398,12 @@ export const App: React.FC = () => {
           {/* 左侧：已打开笔记多标签页 */}
           <div className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto h-full py-1">
             {openRecordIds.map((rid) => {
-              const isAct = activeRecord?.id === rid
+              const isAct = activeRecordId === rid
               const summary = records.find((r) => r.id === rid)
               const tabTitle = isAct
-                ? activeRecord.title || '未命名笔记'
+                ? activeRecordTitle || '未命名笔记'
                 : summary?.title || '未命名笔记'
-              const tabSubjId = isAct ? activeRecord.subject : summary?.subject
+              const tabSubjId = isAct ? activeRecordSubject : summary?.subject
               const tabSubj = subjects.find((s) => s.id === tabSubjId) || subjects[0]
               return (
                 <div
@@ -470,10 +473,10 @@ export const App: React.FC = () => {
           </div>
 
           {/* 右侧：当前笔记 #知识标签 快捷编辑 */}
-          {activeRecord && (
+          {activeRecordId && (
             <div className="flex items-center gap-1 shrink-0 max-w-[42%] overflow-x-auto">
               <Tag className="w-3 h-3 opacity-45 shrink-0" />
-              {activeRecord.tags.map((tag) => (
+              {(activeRecordTags || []).map((tag) => (
                 <span
                   key={tag}
                   className="group inline-flex items-center gap-0.5 h-5 px-1.5 rounded-md text-[10px] bg-sky-500/12 text-sky-600 dark:text-sky-300 shrink-0"
@@ -625,7 +628,7 @@ export const App: React.FC = () => {
               onClick={async () => {
                 const targetRid = tabContextMenu.recordId
                 setTabContextMenu(null)
-                if (activeRecord?.id !== targetRid) {
+                if (activeRecordId !== targetRid) {
                   await openRecord(targetRid)
                 }
                 setActiveModal('history')

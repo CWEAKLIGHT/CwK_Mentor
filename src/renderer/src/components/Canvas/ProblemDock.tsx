@@ -2,13 +2,15 @@ import React, { useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronDown, ChevronUp, Sparkles, Trash2, Plus, Image as ImageIcon, ImagePlus } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
+import { startRobustPointerDrag } from '../../utils/pointerDrag'
 
 interface ProblemDockProps {
   resolveDropWorld?: (clientX: number, clientY: number) => { x: number; y: number; inside: boolean }
 }
 
-export const ProblemDock: React.FC<ProblemDockProps> = ({ resolveDropWorld }) => {
-  const activeRecord = useAppStore((s) => s.activeRecord)
+export const ProblemDock: React.FC<ProblemDockProps> = React.memo(({ resolveDropWorld }) => {
+  const problemImages = useAppStore((s) => s.activeRecord?.problemImages)
+  const problemText = useAppStore((s) => s.activeRecord?.problemText ?? '')
   const assetCache = useAppStore((s) => s.assetCache)
   const removeProblemImage = useAppStore((s) => s.removeProblemImage)
   const prepareMentorPrompt = useAppStore((s) => s.prepareMentorPrompt)
@@ -20,9 +22,9 @@ export const ProblemDock: React.FC<ProblemDockProps> = ({ resolveDropWorld }) =>
   const [selectedIdx, setSelectedIdx] = useState(0)
   const [dragPlace, setDragPlace] = useState<{ x: number; y: number; inside: boolean } | null>(null)
 
-  if (!activeRecord) return null
-  const imgs = activeRecord.problemImages
-  if (imgs.length === 0 && !activeRecord.problemText.trim()) return null
+  if (!problemImages) return null
+  const imgs = problemImages
+  if (imgs.length === 0 && !problemText.trim()) return null
 
   const safeIdx = Math.min(selectedIdx, Math.max(0, imgs.length - 1))
   const currentImg = imgs[safeIdx]
@@ -43,62 +45,57 @@ export const ProblemDock: React.FC<ProblemDockProps> = ({ resolveDropWorld }) =>
     const startX = e.clientX
     const startY = e.clientY
     let dragging = false
+    let lastClientX = startX
+    let lastClientY = startY
 
-    const cleanup = () => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-      window.removeEventListener('pointercancel', onCancel)
-      setDragPlace(null)
-    }
-
-    const onMove = (ev: PointerEvent) => {
-      if (!dragging && Math.hypot(ev.clientX - startX, ev.clientY - startY) >= 6) {
-        dragging = true
-      }
-      if (dragging) {
-        const res = resolveDropWorld ? resolveDropWorld(ev.clientX, ev.clientY) : { x: 0, y: 0, inside: true }
-        setDragPlace({ x: ev.clientX, y: ev.clientY, inside: res.inside })
-      }
-    }
-
-    const onUp = (ev: PointerEvent) => {
-      cleanup()
-      if (!dragging) {
-        void addCanvasImage(srcSnapshot, captionSnapshot)
-        setCollapsed(true)
-        return
-      }
-      if (resolveDropWorld) {
-        const res = resolveDropWorld(ev.clientX, ev.clientY)
-        if (res.inside) {
-          void addCanvasImage(srcSnapshot, captionSnapshot, { x: res.x, y: res.y })
-          setCollapsed(true)
-        } else {
-          showToast('未拖入画布区域，已取消放置')
+    startRobustPointerDrag({
+      pointerId: e.pointerId,
+      captureTarget: e.currentTarget,
+      onMove: (ev) => {
+        lastClientX = ev.clientX
+        lastClientY = ev.clientY
+        if (!dragging && Math.hypot(ev.clientX - startX, ev.clientY - startY) >= 6) {
+          dragging = true
         }
-      } else {
-        void addCanvasImage(srcSnapshot, captionSnapshot)
-        setCollapsed(true)
+        if (dragging) {
+          const res = resolveDropWorld ? resolveDropWorld(ev.clientX, ev.clientY) : { x: 0, y: 0, inside: true }
+          setDragPlace({ x: ev.clientX, y: ev.clientY, inside: res.inside })
+        }
+      },
+      onEnd: (reason) => {
+        setDragPlace(null)
+        if (reason === 'escape' || reason === 'blur') return
+        if (!dragging) {
+          if (reason === 'pointerup' || reason === 'released') {
+            void addCanvasImage(srcSnapshot, captionSnapshot)
+            setCollapsed(true)
+          }
+          return
+        }
+        if (resolveDropWorld) {
+          const res = resolveDropWorld(lastClientX, lastClientY)
+          if (res.inside) {
+            void addCanvasImage(srcSnapshot, captionSnapshot, { x: res.x, y: res.y })
+            setCollapsed(true)
+          } else {
+            showToast('未拖入画布区域，已取消放置')
+          }
+        } else {
+          void addCanvasImage(srcSnapshot, captionSnapshot)
+          setCollapsed(true)
+        }
       }
-    }
-
-    const onCancel = () => {
-      cleanup()
-    }
-
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
-    window.addEventListener('pointercancel', onCancel)
+    })
   }
 
   return (
     <>
       <div
-        className={`absolute top-3 left-1/2 -translate-x-1/2 z-20 max-w-[min(680px,calc(100%-32px))] w-fit rounded-2xl border shadow-sm backdrop-blur-md transition-all ${
+        className={`absolute top-3 left-1/2 -translate-x-1/2 z-20 max-w-[min(680px,calc(100%-32px))] w-fit rounded-2xl border shadow-sm transition-all ${
           dragPlace ? 'opacity-35 pointer-events-none' : ''
         }`}
         style={{
-          backgroundColor: 'var(--bg-surface)',
+          backgroundColor: 'var(--bg-elevated)',
           borderColor: 'var(--border-subtle)',
           color: 'var(--text-primary)'
         }}
@@ -201,9 +198,9 @@ export const ProblemDock: React.FC<ProblemDockProps> = ({ resolveDropWorld }) =>
                 draggable={false}
               />
             )}
-            {activeRecord.problemText.trim() && (
+            {problemText.trim() && (
               <p className="mt-1.5 text-xs opacity-85 max-h-24 overflow-y-auto whitespace-pre-wrap">
-                {activeRecord.problemText}
+                {problemText}
               </p>
             )}
           </div>
@@ -247,4 +244,4 @@ export const ProblemDock: React.FC<ProblemDockProps> = ({ resolveDropWorld }) =>
         )}
     </>
   )
-}
+})
