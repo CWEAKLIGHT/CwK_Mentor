@@ -351,64 +351,102 @@
   scroll-margin-top: 16px;
 }
 
-/* 文档阅读器：荧光笔文字高亮与批注下划线 */
-.mentor-prose mark.mentor-hl {
+/* 文档阅读器：荧光笔文字与 KaTeX 公式高亮 + 批注下划线 */
+.mentor-prose .mentor-hl {
   color: inherit;
   border-radius: 4px;
   padding: 0.05em 0.16em;
   cursor: pointer;
-  transition: filter 0.15s ease, box-shadow 0.15s ease;
+  transition: filter 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
 }
-.mentor-prose mark.mentor-hl:hover {
-  filter: brightness(1.06);
+.mentor-prose .katex.mentor-hl {
+  display: inline-block;
+  border-radius: 6px;
+  padding: 0.08em 0.28em;
+  margin: 0 0.04em;
+  vertical-align: baseline;
+}
+.mentor-prose .katex-display > .katex.mentor-hl {
+  padding: 0.22em 0.55em;
+  border-radius: 8px;
+}
+.mentor-prose .mentor-hl:hover {
+  filter: brightness(1.08);
 }
 .mentor-prose mark.mentor-hl-has-note {
   text-decoration: underline wavy;
   text-decoration-thickness: 1.5px;
   text-underline-offset: 3px;
 }
-.mentor-prose mark.mentor-hl-flash {
-  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.65);
+.mentor-prose .katex.mentor-hl-has-note {
+  border-bottom: 2px dashed currentColor;
+}
+.mentor-prose .mentor-hl-flash {
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.72) !important;
 }
 
 /* 温润纸白主题荧光笔 */
-.mentor-prose mark.mentor-hl-yellow {
-  background: rgba(250, 204, 21, 0.42);
+.mentor-prose .mentor-hl-yellow {
+  background: rgba(250, 204, 21, 0.44);
   text-decoration-color: #ca8a04;
 }
-.mentor-prose mark.mentor-hl-pink {
-  background: rgba(244, 114, 182, 0.34);
+.mentor-prose .katex.mentor-hl-yellow {
+  box-shadow: inset 0 0 0 1px rgba(202, 138, 4, 0.35);
+}
+.mentor-prose .mentor-hl-pink {
+  background: rgba(244, 114, 182, 0.36);
   text-decoration-color: #db2777;
 }
-.mentor-prose mark.mentor-hl-cyan {
-  background: rgba(56, 189, 248, 0.3);
+.mentor-prose .katex.mentor-hl-pink {
+  box-shadow: inset 0 0 0 1px rgba(219, 39, 119, 0.3);
+}
+.mentor-prose .mentor-hl-cyan {
+  background: rgba(56, 189, 248, 0.32);
   text-decoration-color: #0284c7;
 }
-.mentor-prose mark.mentor-hl-green {
-  background: rgba(52, 211, 153, 0.32);
+.mentor-prose .katex.mentor-hl-cyan {
+  box-shadow: inset 0 0 0 1px rgba(2, 132, 199, 0.32);
+}
+.mentor-prose .mentor-hl-green {
+  background: rgba(52, 211, 153, 0.34);
   text-decoration-color: #059669;
 }
+.mentor-prose .katex.mentor-hl-green {
+  box-shadow: inset 0 0 0 1px rgba(5, 150, 105, 0.32);
+}
 
-/* 柔墨暗色主题荧光笔（高对比但不刺眼） */
-.theme-ink .mentor-prose mark.mentor-hl-yellow {
-  background: rgba(250, 204, 21, 0.28);
-  color: #fef9c3;
+/* 柔墨暗色主题荧光笔（公式与文字均显著提亮、高对比不刺眼） */
+.theme-ink .mentor-prose .mentor-hl-yellow {
+  background: rgba(250, 204, 21, 0.32);
+  color: #fef08a;
   text-decoration-color: #facc15;
 }
-.theme-ink .mentor-prose mark.mentor-hl-pink {
-  background: rgba(236, 72, 153, 0.32);
-  color: #fce7f3;
+.theme-ink .mentor-prose .katex.mentor-hl-yellow {
+  box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.48), 0 0 10px rgba(250, 204, 21, 0.16);
+}
+.theme-ink .mentor-prose .mentor-hl-pink {
+  background: rgba(236, 72, 153, 0.34);
+  color: #fbcfe8;
   text-decoration-color: #f472b6;
 }
-.theme-ink .mentor-prose mark.mentor-hl-cyan {
-  background: rgba(14, 165, 233, 0.3);
-  color: #e0f2fe;
+.theme-ink .mentor-prose .katex.mentor-hl-pink {
+  box-shadow: 0 0 0 1px rgba(244, 114, 182, 0.48), 0 0 10px rgba(236, 72, 153, 0.16);
+}
+.theme-ink .mentor-prose .mentor-hl-cyan {
+  background: rgba(14, 165, 233, 0.34);
+  color: #bae6fd;
   text-decoration-color: #38bdf8;
 }
-.theme-ink .mentor-prose mark.mentor-hl-green {
-  background: rgba(16, 185, 129, 0.3);
-  color: #d1fae5;
+.theme-ink .mentor-prose .katex.mentor-hl-cyan {
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.5), 0 0 10px rgba(14, 165, 233, 0.18);
+}
+.theme-ink .mentor-prose .mentor-hl-green {
+  background: rgba(16, 185, 129, 0.34);
+  color: #a7f3d0;
   text-decoration-color: #34d399;
+}
+.theme-ink .mentor-prose .katex.mentor-hl-green {
+  box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.48), 0 0 10px rgba(16, 185, 129, 0.16);
 }
 
 /* 加粗文字自动「米色荧光笔」涂绘模式（忽略标题/表头/提示框标题，支持与手动荧光笔叠加涂绘） */

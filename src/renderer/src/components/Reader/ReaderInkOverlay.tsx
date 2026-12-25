@@ -57,20 +57,29 @@ const CommittedReaderStrokes: React.FC<{
   strokes: ReaderInkStroke[]
   w: number
   h: number
-}> = React.memo(({ strokes, w, h }) => (
+  isInkTheme: boolean
+}> = React.memo(({ strokes, w, h, isInkTheme }) => (
   <>
-    {strokes.map((st) => (
-      <path
-        key={st.id}
-        d={buildSvgPath(st.points, w, h)}
-        fill="none"
-        stroke={st.color}
-        strokeWidth={st.width}
-        strokeOpacity={st.opacity}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    ))}
+    {strokes.map((st) => {
+      const isHighlighter = st.tool === 'highlighter'
+      return (
+        <path
+          key={st.id}
+          d={buildSvgPath(st.points, w, h)}
+          fill="none"
+          stroke={st.color}
+          strokeWidth={st.width}
+          strokeOpacity={isHighlighter && isInkTheme ? Math.max(0.42, st.opacity) : st.opacity}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          style={
+            isHighlighter
+              ? { mixBlendMode: isInkTheme ? 'screen' : 'multiply' }
+              : undefined
+          }
+        />
+      )
+    })}
   </>
 ))
 
@@ -90,6 +99,7 @@ export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
   onRegionCaptured
 }) => {
   const settings = useAppStore((s) => s.settings)
+  const isInkTheme = settings.canvas.theme === 'ink'
   const svgRef = useRef<SVGSVGElement | null>(null)
   const svgRectRef = useRef<DOMRect | null>(null)
   const draftPathRef = useRef<SVGPathElement | null>(null)
@@ -155,9 +165,14 @@ export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
     const rect = svgRectRef.current
     const w = rect?.width || box.w
     const h = rect?.height || box.h
+    const isHighlighter = draft.tool === 'highlighter'
     pathEl.setAttribute('stroke', draft.color)
     pathEl.setAttribute('stroke-width', String(draft.width))
-    pathEl.setAttribute('stroke-opacity', String(draft.opacity))
+    pathEl.setAttribute(
+      'stroke-opacity',
+      String(isHighlighter && isInkTheme ? Math.max(0.42, draft.opacity) : draft.opacity)
+    )
+    pathEl.style.mixBlendMode = isHighlighter ? (isInkTheme ? 'screen' : 'multiply') : ''
     pathEl.setAttribute('d', buildSvgPath(draft.points, w, h))
   }
 
@@ -404,7 +419,6 @@ export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
   const useCustomPenCursor =
     mode === 'pen' || mode === 'highlighter' || mode === 'eraser'
 
-  const isInkTheme = settings.canvas.theme === 'ink'
   const cursorPreset = settings.canvas.cursorPreset || 'dot'
   const cursorSize = Math.max(4, Math.min(24, settings.canvas.cursorSize || 8))
   const isShowingEraser = mode === 'eraser' || tempEraserHover
@@ -448,7 +462,7 @@ export const ReaderInkOverlay: React.FC<ReaderInkOverlayProps> = ({
               : ''
         }`}
       >
-        <CommittedReaderStrokes strokes={strokes} w={box.w} h={box.h} />
+        <CommittedReaderStrokes strokes={strokes} w={box.w} h={box.h} isInkTheme={isInkTheme} />
         <path ref={draftPathRef} fill="none" strokeLinecap="round" strokeLinejoin="round" />
 
         {/* 局部框选问导师时的虚线框 */}

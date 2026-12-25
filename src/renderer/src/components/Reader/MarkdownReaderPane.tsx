@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { startRobustPointerDrag } from '../../utils/pointerDrag'
 import {
+  applyHighlightsToDom,
+  extractSelectionAnchor,
+  unwrapAllHighlights
+} from '../../utils/readerHighlight'
+import {
   BookOpen,
   FolderOpen,
   FileText,
@@ -71,129 +76,6 @@ function loadSavedFontScale(): number {
     if (Number.isFinite(v) && v >= 70 && v <= 180) return Math.round(v)
   } catch {}
   return 100
-}
-
-/**
- * 清理容器内之前注入的 <mark class="mentor-hl">，还原为干净文本节点（避免和 React diff 冲突）
- */
-function unwrapAllHighlights(container: HTMLElement): void {
-  const marks = container.querySelectorAll('mark.mentor-hl')
-  marks.forEach((mark) => {
-    const parent = mark.parentNode
-    if (!parent) return
-    while (mark.firstChild) {
-      parent.insertBefore(mark.firstChild, mark)
-    }
-    parent.removeChild(mark)
-    parent.normalize()
-  })
-}
-
-/**
- * 在渲染后的 Markdown 正文 DOM 中安全地把持久化高亮渲染为 <mark>
- */
-function applyHighlightsToDom(container: HTMLElement, highlights: ReaderHighlight[]): void {
-  unwrapAllHighlights(container)
-  if (!highlights.length) return
-
-  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
-    acceptNode(node) {
-      if (!node.nodeValue || !node.nodeValue.length) return NodeFilter.FILTER_REJECT
-      const parentEl = node.parentElement
-      if (!parentEl) return NodeFilter.FILTER_REJECT
-      if (parentEl.closest('.mentor-mermaid-card, .katex, .mentor-code-header')) {
-        return NodeFilter.FILTER_REJECT
-      }
-      return NodeFilter.FILTER_ACCEPT
-    }
-  })
-
-  interface TextSegment {
-    node: Text
-    start: number
-    end: number
-  }
-  const segments: TextSegment[] = []
-  let fullText = ''
-  let cur: Node | null
-  while ((cur = walker.nextNode())) {
-    const t = cur as Text
-    const val = t.nodeValue || ''
-    const start = fullText.length
-    fullText += val
-    segments.push({ node: t, start, end: fullText.length })
-  }
-  if (!fullText) return
-
-  interface MatchSpan {
-    start: number
-    end: number
-    hl: ReaderHighlight
-  }
-  const spans: MatchSpan[] = []
-
-  for (const hl of highlights) {
-    const q = hl.quote
-    if (!q) continue
-    let idx = -1
-    if (hl.prefix || hl.suffix) {
-      const composite = `${hl.prefix}${q}${hl.suffix}`
-      const cIdx = fullText.indexOf(composite)
-      if (cIdx !== -1) {
-        idx = cIdx + hl.prefix.length
-      }
-    }
-    if (idx === -1 && hl.prefix) {
-      const pIdx = fullText.indexOf(`${hl.prefix}${q}`)
-      if (pIdx !== -1) idx = pIdx + hl.prefix.length
-    }
-    if (idx === -1) {
-      idx = fullText.indexOf(q)
-    }
-    if (idx !== -1) {
-      spans.push({ start: idx, end: idx + q.length, hl })
-    }
-  }
-
-  // 过滤重叠并按起始位置从后往前包裹，确保文本节点切分偏移永远准确
-  spans.sort((a, b) => a.start - b.start)
-  const nonOverlapping: MatchSpan[] = []
-  let lastEnd = -1
-  for (const sp of spans) {
-    if (sp.start >= lastEnd) {
-      nonOverlapping.push(sp)
-      lastEnd = sp.end
-    }
-  }
-
-  for (let i = nonOverlapping.length - 1; i >= 0; i--) {
-    const { start, end, hl } = nonOverlapping[i]
-    for (let s = segments.length - 1; s >= 0; s--) {
-      const seg = segments[s]
-      if (seg.end <= start || seg.start >= end) continue
-      const localStart = Math.max(0, start - seg.start)
-      const localEnd = Math.min(seg.node.length, end - seg.start)
-      if (localEnd <= localStart) continue
-
-      const targetTextNode = seg.node
-      let middleNode = targetTextNode
-      if (localEnd < middleNode.length) {
-        middleNode.splitText(localEnd)
-      }
-      if (localStart > 0) {
-        middleNode = middleNode.splitText(localStart)
-      }
-
-      const mark = document.createElement('mark')
-      mark.className = `mentor-hl mentor-hl-${hl.color}${hl.note.trim() ? ' mentor-hl-has-note' : ''}`
-      mark.dataset.hlId = hl.id
-      if (hl.note.trim()) {
-        mark.title = `批注：${hl.note.trim()}`
-      }
-      middleNode.parentNode?.insertBefore(mark, middleNode)
-      mark.appendChild(middleNode)
-    }
-  }
 }
 
 export const MarkdownReaderPane: React.FC = () => {
@@ -469,8 +351,6 @@ export const MarkdownReaderPane: React.FC = () => {
     if (inkMode !== 'browse' || !file) return
     const sel = window.getSelection()
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) return
-    const text = sel.toString().trim()
-    if (!text || text.length < 1) return
 
     const container = articleRef.current
     if (!container || !sel.anchorNode || !container.contains(sel.anchorNode)) return
@@ -479,33 +359,43 @@ export const MarkdownReaderPane: React.FC = () => {
     const rect = range.getBoundingClientRect()
     if (rect.width === 0 && rect.height === 0) return
 
-    // 采集前后上下文作为锚点，确保多次出现同词也能精准定位
-    const full = container.textContent || ''
-    const idx = full.indexOf(text)
-    const prefix = idx > 0 ? full.slice(Math.max(0, idx - 18), idx) : ''
-    const suffix = idx >= 0 ? full.slice(idx + text.length, idx + text.length + 18) : ''
+    // 基于与 applyHighlightsToDom 完全一致的「文本 + KaTeX 原子公式块」统一索引采集锚点
+    const anchor = extractSelectionAnchor(container, range)
+    let quote = anchor?.quote || ''
+    let prefix = anchor?.prefix || ''
+    let suffix = anchor?.suffix || ''
+
+    if (!quote) {
+      const fallbackText = sel.toString().trim()
+      if (!fallbackText) return
+      quote = fallbackText
+      const full = container.textContent || ''
+      const idx = full.indexOf(fallbackText)
+      prefix = idx > 0 ? full.slice(Math.max(0, idx - 18), idx) : ''
+      suffix = idx >= 0 ? full.slice(idx + fallbackText.length, idx + fallbackText.length + 18) : ''
+    }
 
     const popW = 310
     const x = Math.max(12, Math.min(rect.left + rect.width / 2 - popW / 2, window.innerWidth - popW - 12))
     const y = Math.max(54, rect.top - 48)
     setEditingHl(null)
-    setSelectionMenu({ quote: text, prefix, suffix, x, y })
+    setSelectionMenu({ quote, prefix, suffix, x, y })
   }
 
   const handleArticleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (inkMode !== 'browse') return
     const target = e.target as HTMLElement | null
-    const mark = target?.closest('mark.mentor-hl') as HTMLElement | null
-    if (!mark) {
+    const hlEl = target?.closest('.mentor-hl[data-hl-id]') as HTMLElement | null
+    if (!hlEl) {
       if (editingHl) setEditingHl(null)
       return
     }
-    const hlId = mark.dataset.hlId
+    const hlId = hlEl.dataset.hlId
     if (!hlId) return
     const found = highlights.find((h) => h.id === hlId)
     if (!found) return
     e.stopPropagation()
-    const rect = mark.getBoundingClientRect()
+    const rect = hlEl.getBoundingClientRect()
     setSelectionMenu(null)
     setEditingHl({
       id: found.id,
@@ -518,14 +408,14 @@ export const MarkdownReaderPane: React.FC = () => {
   const handleJumpToHighlight = (hlId: string) => {
     const container = scrollContainerRef.current
     if (!container) return
-    const mark = container.querySelector<HTMLElement>(`mark[data-hl-id="${CSS.escape(hlId)}"]`)
-    if (!mark) {
+    const targetEl = container.querySelector<HTMLElement>(`.mentor-hl[data-hl-id="${CSS.escape(hlId)}"]`)
+    if (!targetEl) {
       showToast('原文中未定位到该高亮（可能原文档已修改）')
       return
     }
-    mark.scrollIntoView({ behavior: 'smooth', block: 'center' })
-    mark.classList.add('mentor-hl-flash')
-    setTimeout(() => mark.classList.remove('mentor-hl-flash'), 1200)
+    targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    targetEl.classList.add('mentor-hl-flash')
+    setTimeout(() => targetEl.classList.remove('mentor-hl-flash'), 1200)
   }
 
   const handleExportNotes = () => {

@@ -3,6 +3,7 @@ import {
   extractMarkdownHeadings,
   makeHeadingId,
   normalizeCjkBold,
+  normalizeMathDelimiters,
   resolveCalloutMeta,
   stripInlineMarkdown
 } from '../src/shared/markdownUtils'
@@ -48,5 +49,23 @@ describe('markdownUtils', () => {
     const input = '按**「核心概念」**整理，保持 `**「代码不改」**` 原样'
     const output = normalizeCjkBold(input)
     expect(output).toBe('按**\u200B「核心概念」\u200B**整理，保持 `**「代码不改」**` 原样')
+  })
+
+  it('normalizeMathDelimiters 绝不跨行吞掉列表符或把相邻 $$ 粘成 $$$$，且保留相邻公式间正文空格', () => {
+    const input = [
+      '  * **吸收律**：',
+      '    * $A + AB = A$，$A(A+B) = A$',
+      '    * $A + \\overline{A}B = A + B$，$A(\\overline{A}+B) = AB$',
+      '  * **多余项定律**：',
+      '    $$AB + \\overline{A}C + BC = AB + \\overline{A}C$$',
+      '    $$(A+B)(\\overline{A}+C)(B+C) = (A+B)(\\overline{A}+C)$$',
+      '共有 $2^n$ 个最小项，每个最小项包含全部 $n$ 个变量；以及 $ x + y $ 与 \\(a+b\\)。'
+    ].join('\n')
+
+    const out = normalizeMathDelimiters(input)
+    expect(out).not.toContain('$$$$')
+    expect(out).toContain('    * $A + AB = A$，$A(A+B) = A$\n    * $A + \\overline{A}B = A + B$')
+    expect(out).toContain('共有 $2^n$ 个最小项，每个最小项包含全部 $n$ 个变量')
+    expect(out).toContain('以及 $x + y$ 与 $a+b$。')
   })
 })

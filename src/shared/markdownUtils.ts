@@ -124,3 +124,77 @@ export function normalizeCjkBold(markdown: string): string {
     })
     .join('')
 }
+
+/**
+ * 兼容模型常见的 \[...\] 与 \(...\) LaTeX 分隔符，统一归一化为 $$...$$ 和 $...$，
+ * 并仅在单行内成对 `$` 内部安全修整首尾水平空格（绝不跨换行、绝不跨越相邻公式吞正文或把 $$ 粘成 $$$$），
+ * 同时保护围栏代码块与行内代码不动。
+ */
+export function normalizeMathDelimiters(text: string): string {
+  const segments = text.split(/(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)/g)
+  return segments
+    .map((seg, idx) => {
+      if (idx % 2 === 1) return seg
+      const converted = seg
+        .replace(/\\\[([\s\S]*?)\\\]/g, (_m, inner: string) => `\n$$\n${inner.trim()}\n$$\n`)
+        .replace(/\\\(([\s\S]*?)\\\)/g, (_m, inner: string) => `$${inner.trim()}$`)
+
+      // 逐行扫描成对单 `$`，只修整单行公式内部首尾的水平空格（[ \t]+），不碰 `$$` 与跨行内容
+      return converted
+        .split('\n')
+        .map((line) => {
+          if (!line.includes('$')) return line
+          let out = ''
+          let i = 0
+          const len = line.length
+          while (i < len) {
+            // 转义 \$ 原样保留
+            if (line[i] === '\\' && i + 1 < len && line[i + 1] === '$') {
+              out += '\\$'
+              i += 2
+              continue
+            }
+            // 块级 $$ 原样保留
+            if (line[i] === '$' && i + 1 < len && line[i + 1] === '$') {
+              out += '$$'
+              i += 2
+              continue
+            }
+            if (line[i] === '$') {
+              // 寻找同行内下一个未转义的单个 `$`
+              let j = i + 1
+              while (j < len) {
+                if (line[j] === '\\' && j + 1 < len && line[j + 1] === '$') {
+                  j += 2
+                  continue
+                }
+                if (line[j] === '$') {
+                  // 若遇到 $$ 则不是行内闭合
+                  if (j + 1 < len && line[j + 1] === '$') {
+                    j = -1
+                  }
+                  break
+                }
+                j++
+              }
+              if (j > i + 1 && j < len) {
+                const rawInner = line.slice(i + 1, j)
+                const trimmed = rawInner.trim()
+                if (trimmed.length > 0 && rawInner !== trimmed) {
+                  out += `$${trimmed}$`
+                } else {
+                  out += line.slice(i, j + 1)
+                }
+                i = j + 1
+                continue
+              }
+            }
+            out += line[i]
+            i++
+          }
+          return out
+        })
+        .join('\n')
+    })
+    .join('')
+}

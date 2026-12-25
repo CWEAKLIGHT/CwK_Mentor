@@ -16,6 +16,7 @@ import {
 import {
   makeHeadingId,
   normalizeCjkBold,
+  normalizeMathDelimiters,
   resolveCalloutMeta,
   type CalloutTone
 } from '../../../../shared/markdownUtils'
@@ -26,25 +27,6 @@ interface MarkdownMathProps {
   className?: string
   enableHeadingIds?: boolean
   boldBeigeHighlight?: boolean
-}
-
-/**
- * 兼容模型常见的 \[...\] 与 \(...\) LaTeX 分隔符，统一归一化为 $$...$$ 和 $...$，
- * 并修整行内 $ ... $ 首尾多余空格（避免 remark-math 拒解析），同时保护代码块不动。
- */
-function normalizeMathDelimiters(text: string): string {
-  const segments = text.split(/(```[\s\S]*?```|`[^`\n]+`)/g)
-  return segments
-    .map((seg, idx) => {
-      // 奇数下标是代码段，保持原样
-      if (idx % 2 === 1) return seg
-      return seg
-        .replace(/\\\[([\s\S]*?)\\\]/g, (_m, inner) => `\n$$\n${inner.trim()}\n$$\n`)
-        .replace(/\\\(([\s\S]*?)\\\)/g, (_m, inner) => `$${inner.trim()}$`)
-        .replace(/\$([^\s$\n](?:[^$\n]*?[^\s$\n])?)\$/g, (_m, inner) => `$${inner}$`)
-        .replace(/\$\s+([^$\n]+?)\s+\$/g, (_m, inner) => `$${inner.trim()}$`)
-    })
-    .join('')
 }
 
 /**
